@@ -20,7 +20,7 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { AccessibilityModal } from './components/AccessibilityModal';
 import { AdminDashboard, type AdminTab } from './components/AdminDashboard';
 import { AdminLoginModal } from './components/AdminLoginModal';
@@ -45,6 +45,7 @@ import type {
   ReportSchedule,
   Reservation,
   SessionInfo,
+  StorageMode,
   UserRole,
 } from './types/library';
 
@@ -93,6 +94,9 @@ export default function App() {
   const [heroSlides, setHeroSlides] = useState<HeroSlide[]>([]);
   const [connectedClients, setConnectedClients] = useState(1);
   const [sseConnected, setSseConnected] = useState(false);
+  const [isServerless, setIsServerless] = useState(false);
+  const [storageMode, setStorageMode] = useState<StorageMode>('local-fs');
+  const syncVersionRef = useRef<number>(0);
 
   // Session & navigation state (token kept strictly in React memory)
   const [session, setSession] = useState<SessionInfo | null>(null);
@@ -130,6 +134,15 @@ export default function App() {
     if (data.stats) setStats(data.stats);
     if (data.heroSlides) setHeroSlides(data.heroSlides);
     setConnectedClients(data.connectedClients ?? 1);
+    if (typeof data.syncVersion === 'number') {
+      syncVersionRef.current = data.syncVersion;
+    }
+    if (typeof data.isServerless === 'boolean') {
+      setIsServerless(data.isServerless);
+    }
+    if (data.storageMode) {
+      setStorageMode(data.storageMode);
+    }
   }, []);
 
   const openMemberAuth = useCallback((mode: MemberAuthMode = 'login') => {
@@ -180,56 +193,169 @@ export default function App() {
     pushToast('success', 'Anda telah keluar dari sesi Admin.');
   }, [pushToast]);
 
-  // Initial load (Guest mode until member or admin logs in) + SSE live subscription
+  // Initial load (Guest mode until member or admin logs in) + hybrid real-time sync (SSE on Node, adaptive version polling on Vercel)
   useEffect(() => {
     let active = true;
+    let evtSource: EventSource | null = null;
+    let pollTimer: ReturnType<typeof setTimeout> | null = null;
+    let serverlessMode = false;
+    let sseOpen = false;
+    let pollInFlight = false;
+
+    async function pollSync() {
+      if (!active || pollInFlight) return;
+      pollInFlight = true;
+      try {
+        const res = await fetch(`/api/sync?version=${syncVersionRef.current}`, {
+          cache: 'no-store',
+        });
+        if (!res.ok) {
+          if (active && serverlessMode) setSseConnected(false);
+          return;
+        }
+        const payload = (await res.json()) as {
+          changed: boolean;
+          version: number;
+          sync?: LibraryBootstrapPayload;
+        };
+        if (!active) return;
+        if (serverlessMode) {
+          setSseConnected(true);
+        }
+        if (payload.changed && payload.sync) {
+          applySyncPayload(payload.sync);
+        } else if (typeof payload.version === 'number') {
+          syncVersionRef.current = payload.version;
+        }
+      } catch {
+        if (active && serverlessMode) {
+          setSseConnected(false);
+        }
+      } finally {
+        pollInFlight = false;
+      }
+    }
+
+    function scheduleNextPoll() {
+      if (!active) return;
+      if (pollTimer) clearTimeout(pollTimer);
+      const isVisible =
+        typeof document === 'undefined' || document.visibilityState === 'visible';
+      const delay = serverlessMode ? (isVisible ? 2500 : 10000) : sseOpen ? 15000 : 4000;
+      pollTimer = setTimeout(async () => {
+        if (!sseOpen || serverlessMode) {
+          await pollSync();
+        }
+        scheduleNextPoll();
+      }, delay);
+    }
+
+    function startEventSource() {
+      if (evtSource || typeof EventSource === 'undefined') return;
+      evtSource = new EventSource('/api/events');
+      evtSource.onopen = () => {
+        if (!active) return;
+        sseOpen = true;
+        setSseConnected(true);
+      };
+      evtSource.onerror = () => {
+        if (!active) return;
+        sseOpen = false;
+        if (!serverlessMode) {
+          setSseConnected(false);
+        }
+      };
+      evtSource.addEventListener('mode', (event) => {
+        if (!active) return;
+        try {
+          const parsed = JSON.parse((event as MessageEvent).data) as {
+            serverless?: boolean;
+          };
+          if (parsed.serverless) {
+            serverlessMode = true;
+            sseOpen = false;
+            setIsServerless(true);
+            setSseConnected(true);
+            evtSource?.close();
+            evtSource = null;
+            scheduleNextPoll();
+          }
+        } catch {
+          // Ignore malformed mode frame
+        }
+      });
+      evtSource.addEventListener('presence', (event) => {
+        if (!active) return;
+        try {
+          const parsed = JSON.parse((event as MessageEvent).data) as {
+            connectedClients: number;
+          };
+          setConnectedClients(parsed.connectedClients);
+        } catch {
+          // Ignore malformed presence frame
+        }
+      });
+      evtSource.addEventListener('sync', (event) => {
+        if (!active) return;
+        try {
+          const parsed = JSON.parse((event as MessageEvent).data) as LibraryBootstrapPayload;
+          applySyncPayload(parsed);
+        } catch {
+          // Ignore malformed sync frame
+        }
+      });
+    }
 
     async function init() {
       try {
-        const bootRes = await fetch('/api/bootstrap');
+        const bootRes = await fetch('/api/bootstrap', { cache: 'no-store' });
         const bootData = (await bootRes.json()) as LibraryBootstrapPayload;
         if (!active) return;
         applySyncPayload(bootData);
+        serverlessMode = Boolean(bootData.isServerless);
+        if (serverlessMode) {
+          setSseConnected(true);
+        } else {
+          startEventSource();
+        }
       } catch {
         if (active) pushToast('error', 'Gagal memuat data perpustakaan dari server.');
       } finally {
-        if (active) setLoading(false);
+        if (active) {
+          setLoading(false);
+          scheduleNextPoll();
+        }
       }
+    }
+
+    const handleVisibilityOrFocus = () => {
+      if (!active) return;
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      if (serverlessMode || !sseOpen) {
+        void pollSync();
+        scheduleNextPoll();
+      }
+    };
+
+    if (typeof window !== 'undefined') {
+      window.addEventListener('focus', handleVisibilityOrFocus);
+    }
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleVisibilityOrFocus);
     }
 
     init();
 
-    const evtSource = new EventSource('/api/events');
-    evtSource.onopen = () => {
-      if (active) setSseConnected(true);
-    };
-    evtSource.onerror = () => {
-      if (active) setSseConnected(false);
-    };
-    evtSource.addEventListener('presence', (event) => {
-      if (!active) return;
-      try {
-        const parsed = JSON.parse((event as MessageEvent).data) as {
-          connectedClients: number;
-        };
-        setConnectedClients(parsed.connectedClients);
-      } catch {
-        // Ignore malformed presence frame
-      }
-    });
-    evtSource.addEventListener('sync', (event) => {
-      if (!active) return;
-      try {
-        const parsed = JSON.parse((event as MessageEvent).data) as LibraryBootstrapPayload;
-        applySyncPayload(parsed);
-      } catch {
-        // Ignore malformed sync frame
-      }
-    });
-
     return () => {
       active = false;
-      evtSource.close();
+      if (pollTimer) clearTimeout(pollTimer);
+      evtSource?.close();
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('focus', handleVisibilityOrFocus);
+      }
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
+      }
     };
   }, [applySyncPayload, pushToast]);
 
@@ -309,29 +435,83 @@ export default function App() {
       if (!session?.token) {
         throw new Error('Sesi admin belum aktif.');
       }
-      const res = await fetch(`/api/books/${bookId}/pdf`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/pdf',
-          'X-Pdf-Filename': encodeURIComponent(file.name),
-          Authorization: `Bearer ${session.token}`,
-        },
-        body: file,
-      });
-      const rawText = await res.text();
-      let data: { error?: string; sync?: LibraryBootstrapPayload } = {};
-      if (rawText) {
-        try {
-          data = JSON.parse(rawText) as { error?: string; sync?: LibraryBootstrapPayload };
-        } catch {
-          throw new Error(`Gagal mengunggah PDF (HTTP ${res.status}).`);
+      const chunkSize = 2 * 1024 * 1024;
+      let latestSync: LibraryBootstrapPayload | undefined;
+
+      if (file.size > chunkSize) {
+        const uploadId =
+          typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+            ? crypto.randomUUID()
+            : `up-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+        const totalChunks = Math.ceil(file.size / chunkSize);
+
+        for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex++) {
+          const start = chunkIndex * chunkSize;
+          const end = Math.min(file.size, start + chunkSize);
+          const slice = file.slice(start, end);
+
+          const res = await fetch(`/api/books/${bookId}/pdf/chunk`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/octet-stream',
+              'X-Upload-Id': uploadId,
+              'X-Chunk-Index': String(chunkIndex),
+              'X-Total-Chunks': String(totalChunks),
+              'X-Pdf-Filename': encodeURIComponent(file.name),
+              Authorization: `Bearer ${session.token}`,
+            },
+            body: slice,
+          });
+          const rawText = await res.text();
+          let data: { error?: string; sync?: LibraryBootstrapPayload } = {};
+          if (rawText) {
+            try {
+              data = JSON.parse(rawText) as { error?: string; sync?: LibraryBootstrapPayload };
+            } catch {
+              throw new Error(
+                `Gagal mengunggah bagian ${chunkIndex + 1}/${totalChunks} PDF (HTTP ${res.status}).`
+              );
+            }
+          }
+          if (!res.ok) {
+            throw new Error(
+              data.error ||
+                `Gagal mengunggah bagian ${chunkIndex + 1}/${totalChunks} PDF (HTTP ${res.status}).`
+            );
+          }
+          if (data.sync) {
+            latestSync = data.sync;
+          }
+        }
+      } else {
+        const res = await fetch(`/api/books/${bookId}/pdf`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/pdf',
+            'X-Pdf-Filename': encodeURIComponent(file.name),
+            Authorization: `Bearer ${session.token}`,
+          },
+          body: file,
+        });
+        const rawText = await res.text();
+        let data: { error?: string; sync?: LibraryBootstrapPayload } = {};
+        if (rawText) {
+          try {
+            data = JSON.parse(rawText) as { error?: string; sync?: LibraryBootstrapPayload };
+          } catch {
+            throw new Error(`Gagal mengunggah PDF (HTTP ${res.status}).`);
+          }
+        }
+        if (!res.ok) {
+          throw new Error(data.error || `Gagal mengunggah PDF (HTTP ${res.status}).`);
+        }
+        if (data.sync) {
+          latestSync = data.sync;
         }
       }
-      if (!res.ok) {
-        throw new Error(data.error || `Gagal mengunggah PDF (HTTP ${res.status}).`);
-      }
-      if (data.sync) {
-        applySyncPayload(data.sync);
+
+      if (latestSync) {
+        applySyncPayload(latestSync);
       }
       pushToast('success', `Berkas PDF "${file.name}" berhasil ditambahkan ke koleksi.`);
     } catch (err) {
@@ -1027,6 +1207,8 @@ export default function App() {
                 stats={stats}
                 sseConnected={sseConnected}
                 connectedClients={connectedClients}
+                isServerless={isServerless}
+                storageMode={storageMode}
                 authToken={session?.token ?? ''}
                 onCreateBook={handleCreateBook}
                 onUpdateBook={handleUpdateBook}

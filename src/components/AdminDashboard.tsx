@@ -46,6 +46,7 @@ import {
   type ReportKind,
   type ReportSchedule,
   type Reservation,
+  type StorageMode,
 } from '../types/library';
 import {
   formatDateId,
@@ -82,6 +83,8 @@ interface AdminDashboardProps {
   stats: LibraryStatistics;
   sseConnected: boolean;
   connectedClients: number;
+  isServerless?: boolean;
+  storageMode?: StorageMode;
   authToken: string;
   onCreateBook: (
     payload: Omit<Book, 'id' | 'availableCopies' | 'coverUrl' | 'borrowCount' | 'createdAt'> & {
@@ -181,18 +184,24 @@ const GALLERY_PRESETS = [
 function isSafeBookCoverInput(url: string): boolean {
   const trimmed = url.trim();
   if (!trimmed) return true;
-  if (/^data:image\/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$/.test(trimmed)) {
-    return trimmed.length <= 650_000;
+  if (/^data:image\/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=\s]+$/.test(trimmed)) {
+    return trimmed.replace(/\s+/g, '').length <= 900_000;
   }
-  if (/^\/(?:src\/)?assets\/images\/[A-Za-z0-9_.-]+\.(?:jpg|jpeg|png|webp)$/.test(trimmed)) {
+  if (/^\/api\/(?:cover|gallery)-images\/(?:cov|gal)-[a-zA-Z0-9_-]{4,40}\.(?:jpg|jpeg|png|webp)$/.test(trimmed)) {
     return true;
   }
-  try {
-    const parsed = new URL(trimmed);
-    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
-  } catch {
-    return false;
+  if (/^\/(?:src\/)?assets\/(?:images|covers)\/[A-Za-z0-9_.-]+\.(?:jpg|jpeg|png|webp|svg)$/.test(trimmed)) {
+    return true;
   }
+  if (trimmed.length <= 2000) {
+    try {
+      const parsed = new URL(trimmed);
+      return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+    } catch {
+      return false;
+    }
+  }
+  return false;
 }
 
 async function compressCoverFileToDataUrl(file: File): Promise<string> {
@@ -203,8 +212,13 @@ async function compressCoverFileToDataUrl(file: File): Promise<string> {
       const img = new Image();
       img.onerror = () => reject(new Error('Format gambar cover tidak valid.'));
       img.onload = () => {
-        const maxWidth = 560;
-        const scale = img.width > maxWidth ? maxWidth / img.width : 1;
+        const maxWidth = 600;
+        const maxHeight = 900;
+        const scale = Math.min(
+          1,
+          img.width > maxWidth ? maxWidth / img.width : 1,
+          img.height > maxHeight ? maxHeight / img.height : 1
+        );
         const targetW = Math.max(1, Math.round(img.width * scale));
         const targetH = Math.max(1, Math.round(img.height * scale));
         const canvas = document.createElement('canvas');
@@ -218,8 +232,16 @@ async function compressCoverFileToDataUrl(file: File): Promise<string> {
         ctx.fillStyle = '#ffffff';
         ctx.fillRect(0, 0, targetW, targetH);
         ctx.drawImage(img, 0, 0, targetW, targetH);
-        const compressed = canvas.toDataURL('image/jpeg', 0.85);
-        resolve(compressed.length > 620_000 ? canvas.toDataURL('image/jpeg', 0.68) : compressed);
+
+        const qualities = [0.86, 0.76, 0.66, 0.55];
+        for (const q of qualities) {
+          const dataUrl = canvas.toDataURL('image/jpeg', q);
+          if (dataUrl.length <= 520_000) {
+            resolve(dataUrl);
+            return;
+          }
+        }
+        resolve(canvas.toDataURL('image/jpeg', 0.48));
       };
       img.src = String(reader.result);
     };
@@ -268,6 +290,8 @@ export function AdminDashboard({
   stats,
   sseConnected,
   connectedClients,
+  isServerless = false,
+  storageMode = 'local-fs',
   authToken,
   onCreateBook,
   onUpdateBook,
@@ -326,7 +350,7 @@ export function AdminDashboard({
   const [pdfDraftFile, setPdfDraftFile] = useState<File | null>(null);
   const [pdfError, setPdfError] = useState<string | null>(null);
   const [pdfSaving, setPdfSaving] = useState(false);
-  const [previewPdfBook, setPreviewPdfBook] = useState<Book | null>(null);
+  const [previewPdfBookId, setPreviewPdfBookId] = useState<string | null>(null);
 
   const [loanFilter, setLoanFilter] = useState<
     'all' | 'pending_approval' | 'active' | 'overdue' | 'rejected' | 'returned'
@@ -463,6 +487,11 @@ export function AdminDashboard({
     [loans, reviewFineLoanId]
   );
 
+  const previewPdfBook = useMemo(
+    () => (previewPdfBookId ? books.find((b) => b.id === previewPdfBookId) ?? null : null),
+    [books, previewPdfBookId]
+  );
+
   const selectedReport =
     reports.find((r) => r.id === selectedReportId) ?? reports[0] ?? null;
 
@@ -508,9 +537,14 @@ export function AdminDashboard({
 
   async function handleBookFormCoverUpload(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
     setBookFormError(null);
-    if (!['image/png', 'image/jpeg', 'image/jpg', 'image/webp'].includes(file.type)) {
+    const lowerName = file.name.toLowerCase();
+    const isImage =
+      ['image/png', 'image/jpeg', 'image/jpg', 'image/webp'].includes(file.type) ||
+      /\.(png|jpe?g|webp)$/.test(lowerName);
+    if (!isImage) {
       setBookFormError('Harap pilih gambar berformat PNG, JPG, atau WEBP.');
       return;
     }
@@ -613,9 +647,14 @@ export function AdminDashboard({
 
   async function handleCoverModalFileUpload(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
     setCoverError(null);
-    if (!['image/png', 'image/jpeg', 'image/jpg', 'image/webp'].includes(file.type)) {
+    const lowerName = file.name.toLowerCase();
+    const isImage =
+      ['image/png', 'image/jpeg', 'image/jpg', 'image/webp'].includes(file.type) ||
+      /\.(png|jpe?g|webp)$/.test(lowerName);
+    if (!isImage) {
       setCoverError('Harap pilih gambar berformat PNG, JPG, atau WEBP.');
       return;
     }
@@ -1517,6 +1556,23 @@ export function AdminDashboard({
           </div>
         </div>
 
+        {isServerless && storageMode === 'ephemeral-tmp' && (
+          <div className="p-4 rounded-xl border border-amber-200 dark:border-amber-800/80 bg-amber-50/90 dark:bg-amber-950/30 flex items-start gap-3">
+            <AlertTriangle className="w-5 h-5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+            <div className="text-xs text-amber-900 dark:text-amber-200 space-y-1">
+              <div className="font-semibold">
+                Penyimpanan Cloud Vercel Belum Terhubung (Mode Sementara /tmp)
+              </div>
+              <p className="leading-relaxed text-amber-800 dark:text-amber-300/90">
+                Perubahan cover buku dan file PDF saat ini hanya tersimpan di kontainer Vercel yang aktif dan dapat terhapus saat server restart. Hubungkan{' '}
+                <span className="font-mono font-semibold">Vercel Blob</span> (<span className="font-mono">BLOB_READ_WRITE_TOKEN</span>) atau{' '}
+                <span className="font-mono font-semibold">Upstash Redis / Vercel KV</span> (<span className="font-mono">KV_REST_API_URL</span> &amp;{' '}
+                <span className="font-mono">KV_REST_API_TOKEN</span>) di dashboard Storage Vercel agar cover &amp; PDF tersinkron permanen secara real-time di seluruh domain.
+              </p>
+            </div>
+          </div>
+        )}
+
         {/* Search & Filters */}
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="relative flex-1 min-w-64 max-w-md">
@@ -1632,7 +1688,7 @@ export function AdminDashboard({
                         {book.hasPdf ? (
                           <button
                             type="button"
-                            onClick={() => setPreviewPdfBook(book)}
+                            onClick={() => setPreviewPdfBookId(book.id)}
                             className="inline-flex items-center gap-1 text-[11px] font-sans font-semibold text-emerald-700 dark:text-emerald-400 hover:underline cursor-pointer"
                           >
                             <FileCheck2 className="w-3 h-3 shrink-0" />
@@ -2390,7 +2446,7 @@ export function AdminDashboard({
                             <div className="flex items-center gap-2 shrink-0">
                               <button
                                 type="button"
-                                onClick={() => setPreviewPdfBook(selectedPdfBook)}
+                                onClick={() => setPreviewPdfBookId(selectedPdfBook.id)}
                                 className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-[#1A2B5E] dark:text-indigo-300 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 rounded-md cursor-pointer"
                               >
                                 <FileText className="w-3.5 h-3.5" />
@@ -2469,7 +2525,7 @@ export function AdminDashboard({
             book={previewPdfBook}
             authToken={authToken}
             isAdminPreview
-            onClose={() => setPreviewPdfBook(null)}
+            onClose={() => setPreviewPdfBookId(null)}
           />
         )}
       </div>

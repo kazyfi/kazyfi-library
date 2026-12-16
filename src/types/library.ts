@@ -272,6 +272,8 @@ export interface AccessibilityPrefs {
   dyslexiaSpacing: boolean;
 }
 
+export type StorageMode = 'redis+blob' | 'redis' | 'blob' | 'local-fs' | 'ephemeral-tmp';
+
 export interface LibraryBootstrapPayload {
   books: Book[];
   members: Member[];
@@ -284,4 +286,7 @@ export interface LibraryBootstrapPayload {
   stats: LibraryStatistics;
   connectedClients: number;
   heroSlides?: HeroSlide[];
+  syncVersion?: number;
+  isServerless?: boolean;
+  storageMode?: StorageMode;
 }

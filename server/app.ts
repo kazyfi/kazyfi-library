@@ -24,21 +24,36 @@ import {
   type Reservation,
   type UserRole,
 } from '../src/types/library.ts';
+import { createStorageBackend, type StorageBackend } from './storage.ts';
 
 dotenv.config();
 
 const FINE_PER_DAY = 2000;
 const MAX_ACTIVE_LOANS_PER_MEMBER = 3;
 const MAX_PDF_BYTES = 12 * 1024 * 1024;
+const MAX_COVER_IMAGE_BYTES = 4 * 1024 * 1024;
 const MAX_GALLERY_IMAGE_BYTES = 8 * 1024 * 1024;
 const IS_VERCEL = process.env.VERCEL === '1';
 const DATA_DIR = IS_VERCEL
   ? path.resolve('/tmp', 'kazyfi-library-data')
   : path.resolve(process.cwd(), 'data');
 const PDF_DIR = path.resolve(DATA_DIR, 'pdfs');
-const GALLERY_DIR = path.resolve(DATA_DIR, 'gallery');
-const DB_FILE = path.resolve(DATA_DIR, 'library-db.json');
-const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
+
+function resolveSessionSecret(): string {
+  const explicit = (process.env.SESSION_SECRET || '').trim();
+  if (explicit) return explicit;
+  const seedParts = [
+    process.env.ADMIN_USERNAME || '',
+    process.env.ADMIN_PASSWORD || '',
+    process.env.BLOB_READ_WRITE_TOKEN || '',
+    process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN || '',
+    process.env.VERCEL_PROJECT_PRODUCTION_URL || process.env.VERCEL_URL || '',
+    'kazyfi-library-session-v1',
+  ].join(':');
+  return crypto.createHash('sha256').update(seedParts, 'utf-8').digest('hex');
+}
+
+const SESSION_SECRET = resolveSessionSecret();
 
 interface AdminCredential {
   username: string;
@@ -105,13 +120,16 @@ function sanitizeBookCoverUrl(rawCover: unknown): string | null {
   if (typeof rawCover !== 'string') return null;
   const trimmed = rawCover.trim();
   if (!trimmed) return null;
-  if (/^data:image\/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$/.test(trimmed)) {
-    return trimmed.length <= 650_000 ? trimmed : null;
+  if (/^data:image\/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=\s]+$/.test(trimmed)) {
+    return trimmed.length <= 900_000 ? trimmed.replace(/\s+/g, '') : null;
+  }
+  if (/^\/api\/(?:cover|gallery)-images\/(?:cov|gal)-[a-zA-Z0-9_-]{4,40}\.(?:jpg|jpeg|png|webp)$/.test(trimmed)) {
+    return trimmed;
   }
   if (/^\/(?:src\/)?assets\/(?:images|covers)\/[A-Za-z0-9_.-]+\.(?:jpg|jpeg|png|webp|svg)$/.test(trimmed)) {
     return trimmed;
   }
-  if (trimmed.length <= 500) {
+  if (trimmed.length <= 2000) {
     try {
       const parsed = new URL(trimmed);
       if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
@@ -217,13 +235,18 @@ function detectImageFormatFromBuffer(buf: Buffer): { ext: 'png' | 'jpg' | 'webp'
   return null;
 }
 
-function resolveGalleryFilePath(fileName: string): string | null {
+function resolveCoverFileName(fileName: string): string | null {
+  if (!/^cov-[a-zA-Z0-9_-]{4,40}\.(?:jpg|jpeg|png|webp)$/.test(fileName)) {
+    return null;
+  }
+  return fileName;
+}
+
+function resolveGalleryFileName(fileName: string): string | null {
   if (!/^gal-[a-zA-Z0-9_-]{4,40}\.(?:jpg|jpeg|png|webp)$/.test(fileName)) {
     return null;
   }
-  const resolved = path.resolve(GALLERY_DIR, fileName);
-  if (!resolved.startsWith(GALLERY_DIR + path.sep)) return null;
-  return resolved;
+  return fileName;
 }
 
 function resolveBookPdfPath(bookId: string): string | null {
@@ -348,29 +371,41 @@ function createSampleBookPdfBuffer(book: Book): Buffer {
   return Buffer.from(pdf, 'latin1');
 }
 
-function ensureSeededBookPdfs(state: DatabaseState): boolean {
+const FLAGSHIP_SAMPLE_PDF_IDS = ['bk-001', 'bk-009', 'bk-010', 'bk-013'] as const;
+
+function ensureSeededBookPdfs(state: DatabaseState, writeToLocalFs: boolean = true): boolean {
   let changed = false;
   try {
-    fs.mkdirSync(PDF_DIR, { recursive: true });
-    const flagshipIds = ['bk-001', 'bk-009', 'bk-010', 'bk-013'];
-    for (const bookId of flagshipIds) {
+    if (writeToLocalFs) {
+      fs.mkdirSync(PDF_DIR, { recursive: true });
+    }
+    for (const bookId of FLAGSHIP_SAMPLE_PDF_IDS) {
       const book = state.books.find((b) => b.id === bookId);
       if (!book) continue;
-      const pdfPath = resolveBookPdfPath(book.id);
-      if (!pdfPath) continue;
-      if (!fs.existsSync(pdfPath)) {
+      if (writeToLocalFs) {
+        const pdfPath = resolveBookPdfPath(book.id);
+        if (pdfPath && !fs.existsSync(pdfPath)) {
+          const buf = createSampleBookPdfBuffer(book);
+          fs.writeFileSync(pdfPath, buf);
+          book.hasPdf = true;
+          book.pdfFileName = sanitizePdfDisplayName(
+            book.title.replace(/\s+/g, '-').toLowerCase(),
+            book.id
+          );
+          book.pdfFileSize = buf.length;
+          book.pdfUpdatedAt = book.pdfUpdatedAt || new Date().toISOString();
+          changed = true;
+          continue;
+        }
+      }
+      if (!book.hasPdf) {
         const buf = createSampleBookPdfBuffer(book);
-        fs.writeFileSync(pdfPath, buf);
         book.hasPdf = true;
-        book.pdfFileName = sanitizePdfDisplayName(book.title.replace(/\s+/g, '-').toLowerCase(), book.id);
+        book.pdfFileName = sanitizePdfDisplayName(
+          book.title.replace(/\s+/g, '-').toLowerCase(),
+          book.id
+        );
         book.pdfFileSize = buf.length;
-        book.pdfUpdatedAt = book.pdfUpdatedAt || new Date().toISOString();
-        changed = true;
-      } else if (!book.hasPdf) {
-        const stat = fs.statSync(pdfPath);
-        book.hasPdf = true;
-        book.pdfFileName = book.pdfFileName || `${book.id}.pdf`;
-        book.pdfFileSize = stat.size;
         book.pdfUpdatedAt = book.pdfUpdatedAt || new Date().toISOString();
         changed = true;
       }
@@ -437,7 +472,10 @@ function calculateDaysLate(dueAtIso: string, referenceDate: Date = new Date()): 
   return Math.floor(diffMs / (1000 * 60 * 60 * 24));
 }
 
-function reconcileLoansAndBooks(state: DatabaseState): void {
+function reconcileLoansAndBooks(
+  state: DatabaseState,
+  options?: { syncLocalPdfFs?: boolean }
+): void {
   const now = new Date();
   const activeCountByBook = new Map<string, number>();
 
@@ -474,6 +512,8 @@ function reconcileLoansAndBooks(state: DatabaseState): void {
     reviewStats.set(rev.bookId, prev);
   }
 
+  const syncLocalPdfFs = options?.syncLocalPdfFs === true;
+
   for (const book of state.books) {
     const activeBorrowed = activeCountByBook.get(book.id) ?? 0;
     book.availableCopies = Math.max(0, book.totalCopies - activeBorrowed);
@@ -482,21 +522,25 @@ function reconcileLoansAndBooks(state: DatabaseState): void {
         DEFAULT_EXCERPTS[book.id] ||
         `Cuplikan Pembuka — ${book.title}: ${book.synopsis}`;
     }
-    const pdfPath = resolveBookPdfPath(book.id);
-    if (pdfPath && fs.existsSync(pdfPath)) {
-      book.hasPdf = true;
-      if (!book.pdfFileSize) {
-        try {
-          book.pdfFileSize = fs.statSync(pdfPath).size;
-        } catch {
-          // ignore
+    if (syncLocalPdfFs) {
+      const pdfPath = resolveBookPdfPath(book.id);
+      if (pdfPath && fs.existsSync(pdfPath)) {
+        book.hasPdf = true;
+        if (!book.pdfFileSize) {
+          try {
+            book.pdfFileSize = fs.statSync(pdfPath).size;
+          } catch {
+            // ignore
+          }
         }
-      }
-      if (!book.pdfFileName) {
-        book.pdfFileName = `${book.id}.pdf`;
+        if (!book.pdfFileName) {
+          book.pdfFileName = `${book.id}.pdf`;
+        }
+      } else {
+        book.hasPdf = false;
       }
     } else {
-      book.hasPdf = false;
+      book.hasPdf = Boolean(book.hasPdf);
     }
     const rStat = reviewStats.get(book.id);
     book.ratingCount = rStat?.count ?? 0;
@@ -504,8 +548,11 @@ function reconcileLoansAndBooks(state: DatabaseState): void {
   }
 }
 
-function computeStatistics(state: DatabaseState): LibraryStatistics {
-  reconcileLoansAndBooks(state);
+function computeStatistics(
+  state: DatabaseState,
+  options?: { syncLocalPdfFs?: boolean }
+): LibraryStatistics {
+  reconcileLoansAndBooks(state, options);
   const totalTitles = state.books.length;
   const totalCopies = state.books.reduce((sum, b) => sum + b.totalCopies, 0);
   const availableCopies = state.books.reduce((sum, b) => sum + b.availableCopies, 0);
@@ -1444,7 +1491,10 @@ function createInitialSeedState(): DatabaseState {
   return initialState;
 }
 
-function normalizeLoadedState(rawState: Partial<DatabaseState>): DatabaseState {
+async function normalizeLoadedState(
+  rawState: Partial<DatabaseState>,
+  options?: { syncLocalPdfFs?: boolean }
+): Promise<DatabaseState> {
   const seed = createInitialSeedState();
   const rawAdmin = rawState.adminCredential;
   const adminCredential: AdminCredential | null =
@@ -1468,7 +1518,7 @@ function normalizeLoadedState(rawState: Partial<DatabaseState>): DatabaseState {
     }
   }
 
-  let books = Array.isArray(rawState.books) ? [...rawState.books] : [...seed.books];
+  const books = Array.isArray(rawState.books) ? [...rawState.books] : [...seed.books];
   const needsNovelPackMigration = !rawState.seededIndonesianNovelsV1;
   if (needsNovelPackMigration) {
     const existingIds = new Set(books.map((b) => b.id));
@@ -1479,7 +1529,7 @@ function normalizeLoadedState(rawState: Partial<DatabaseState>): DatabaseState {
     }
   }
 
-  let reviews = Array.isArray(rawState.reviews) ? [...rawState.reviews] : [...seed.reviews];
+  const reviews = Array.isArray(rawState.reviews) ? [...rawState.reviews] : [...seed.reviews];
   if (needsNovelPackMigration) {
     const existingReviewIds = new Set(reviews.map((r) => r.id));
     for (const seededReview of seed.reviews) {
@@ -1546,44 +1596,36 @@ function normalizeLoadedState(rawState: Partial<DatabaseState>): DatabaseState {
     state.heroSlides = getDefaultHeroSlides();
   }
   if (!rawState.seededBookPdfsV1) {
-    ensureSeededBookPdfs(state);
+    ensureSeededBookPdfs(state, options?.syncLocalPdfFs === true);
     state.seededBookPdfsV1 = true;
   }
-  reconcileLoansAndBooks(state);
+  reconcileLoansAndBooks(state, options);
   return state;
 }
 
-function loadDatabase(): DatabaseState {
-  try {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
-    fs.mkdirSync(PDF_DIR, { recursive: true });
-    fs.mkdirSync(GALLERY_DIR, { recursive: true });
-    if (!fs.existsSync(DB_FILE)) {
-      const seeded = createInitialSeedState();
-      saveDatabase(seeded);
-      return seeded;
-    }
-    const raw = fs.readFileSync(DB_FILE, 'utf-8');
-    const parsed = JSON.parse(raw) as Partial<DatabaseState>;
-    const normalized = normalizeLoadedState(parsed);
-    if (!parsed.seededIndonesianNovelsV1 || !parsed.seededBookPdfsV1) {
-      saveDatabase(normalized);
-    }
-    return normalized;
-  } catch {
-    return createInitialSeedState();
-  }
+function asyncHandler(
+  fn: (req: AuthenticatedRequest, res: Response, next: NextFunction) => Promise<void> | void
+) {
+  return (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    Promise.resolve(fn(req, res, next)).catch(next);
+  };
 }
 
-function saveDatabase(state: DatabaseState): void {
-  try {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
-    const tempFile = `${DB_FILE}.tmp`;
-    fs.writeFileSync(tempFile, JSON.stringify(state, null, 2), 'utf-8');
-    fs.renameSync(tempFile, DB_FILE);
-  } catch {
-    // Fallback gracefully if filesystem is read-only
-  }
+function decodeImageDataUrl(rawInput: string): { buffer: Buffer; ext: 'png' | 'jpg' | 'webp'; mime: string } | null {
+  const match = /^data:image\/(?:png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=\s]+)$/i.exec(rawInput.trim());
+  if (!match) return null;
+  const buf = Buffer.from(match[1].replace(/\s+/g, ''), 'base64');
+  if (buf.length < 32 || buf.length > MAX_COVER_IMAGE_BYTES) return null;
+  const detected = detectImageFormatFromBuffer(buf);
+  if (!detected) return null;
+  return { buffer: buf, ext: detected.ext, mime: detected.mime };
+}
+
+function extractManagedCoverFileName(coverUrl?: string | null): string | null {
+  if (!coverUrl || typeof coverUrl !== 'string') return null;
+  const cleanUrl = coverUrl.split('?')[0];
+  if (!cleanUrl.startsWith('/api/cover-images/')) return null;
+  return resolveCoverFileName(cleanUrl.slice('/api/cover-images/'.length));
 }
 
 function signSessionToken(payload: SessionPayload): string {
@@ -1720,12 +1762,107 @@ function issueAdminSessionResponse(username: string) {
 }
 
 export function createApiApp(options?: { enableBackgroundScheduler?: boolean }) {
-  const db = loadDatabase();
+  const storage: StorageBackend = createStorageBackend({
+    isVercel: IS_VERCEL,
+    dataDir: DATA_DIR,
+  });
+  let db: DatabaseState = createInitialSeedState();
+  let currentSyncVersion = 1;
+  let initialized = false;
+  let initPromise: Promise<void> | null = null;
+
+  async function seedFlagshipPdfsInStorage(state: DatabaseState): Promise<void> {
+    for (const bookId of FLAGSHIP_SAMPLE_PDF_IDS) {
+      const book = state.books.find((b) => b.id === bookId);
+      if (!book) continue;
+      try {
+        const exists = await storage.hasPdf(book.id);
+        if (!exists) {
+          const buf = createSampleBookPdfBuffer(book);
+          await storage.savePdf(book.id, buf);
+          book.hasPdf = true;
+          book.pdfFileName =
+            book.pdfFileName ||
+            sanitizePdfDisplayName(book.title.replace(/\s+/g, '-').toLowerCase(), book.id);
+          book.pdfFileSize = buf.length;
+          book.pdfUpdatedAt = book.pdfUpdatedAt || new Date().toISOString();
+        }
+      } catch {
+        // Non-fatal: GET /api/books/:id/pdf also has on-the-fly fallback for flagship books
+      }
+    }
+  }
+
+  async function ensureInitialized(): Promise<void> {
+    if (initialized) return;
+    if (!initPromise) {
+      initPromise = (async () => {
+        try {
+          const loaded = await storage.loadDbState();
+          if (loaded.state && typeof loaded.state === 'object') {
+            const rawParsed = loaded.state as Partial<DatabaseState>;
+            db = await normalizeLoadedState(rawParsed, {
+              syncLocalPdfFs: storage.mode === 'local-fs',
+            });
+            currentSyncVersion = Math.max(1, loaded.version);
+            if (!rawParsed.seededIndonesianNovelsV1 || !rawParsed.seededBookPdfsV1) {
+              await seedFlagshipPdfsInStorage(db);
+              await storage.saveDbState(db, currentSyncVersion);
+            }
+          } else {
+            const seeded = createInitialSeedState();
+            ensureSeededBookPdfs(seeded, false);
+            seeded.seededBookPdfsV1 = true;
+            await seedFlagshipPdfsInStorage(seeded);
+            reconcileLoansAndBooks(seeded, { syncLocalPdfFs: false });
+            db = seeded;
+            currentSyncVersion = 1;
+            await storage.saveDbState(db, currentSyncVersion);
+          }
+        } catch {
+          const fallback = createInitialSeedState();
+          ensureSeededBookPdfs(fallback, false);
+          db = fallback;
+          currentSyncVersion = 1;
+        } finally {
+          initialized = true;
+        }
+      })();
+    }
+    await initPromise;
+  }
+
+  async function refreshIfRemoteChanged(): Promise<void> {
+    if (storage.mode === 'local-fs' || storage.mode === 'ephemeral-tmp') {
+      return;
+    }
+    try {
+      const remoteVersion = await storage.getSyncVersion();
+      if (remoteVersion > currentSyncVersion) {
+        const loaded = await storage.loadDbState();
+        if (loaded.state && typeof loaded.state === 'object') {
+          db = await normalizeLoadedState(loaded.state as Partial<DatabaseState>, {
+            syncLocalPdfFs: false,
+          });
+          currentSyncVersion = Math.max(remoteVersion, loaded.version);
+        }
+      }
+    } catch {
+      // Retain in-memory snapshot if transient network read fails
+    }
+  }
+
+  async function persistDatabase(): Promise<void> {
+    currentSyncVersion += 1;
+    await storage.saveDbState(db, currentSyncVersion);
+  }
+
   const app = express();
-  const standardJsonParser = express.json({ limit: '1mb' });
+  const standardJsonParser = express.json({ limit: '2mb' });
   app.use((req: Request, res: Response, next: NextFunction) => {
     if (
-      (req.method === 'POST' && /^\/api\/books\/[^/]+\/pdf$/i.test(req.path)) ||
+      (req.method === 'POST' && /^\/api\/books\/[^/]+\/pdf(?:\/chunk)?$/i.test(req.path)) ||
+      (req.method === 'POST' && req.path === '/api/books/cover-upload') ||
       (req.method === 'POST' && req.path === '/api/gallery/upload') ||
       (req.method === 'PUT' && req.path === '/api/gallery')
     ) {
@@ -1734,6 +1871,15 @@ export function createApiApp(options?: { enableBackgroundScheduler?: boolean }) 
     }
     standardJsonParser(req, res, next);
   });
+
+  app.use(
+    '/api',
+    asyncHandler(async (_req: Request, _res: Response, next: NextFunction) => {
+      await ensureInitialized();
+      await refreshIfRemoteChanged();
+      next();
+    })
+  );
 
   const sseClients = new Set<Response>();
 
@@ -1767,9 +1913,17 @@ export function createApiApp(options?: { enableBackgroundScheduler?: boolean }) 
     return event;
   }
 
-  function buildSyncPayload(eventName: string, activity?: ActivityEvent) {
-    const stats = computeStatistics(db);
-    saveDatabase(db);
+  async function buildSyncPayload(
+    eventName: string,
+    activity?: ActivityEvent,
+    buildOptions?: { skipSave?: boolean }
+  ) {
+    const stats = computeStatistics(db, {
+      syncLocalPdfFs: storage.mode === 'local-fs',
+    });
+    if (!buildOptions?.skipSave) {
+      await persistDatabase();
+    }
     return {
       eventName,
       activity,
@@ -1784,16 +1938,33 @@ export function createApiApp(options?: { enableBackgroundScheduler?: boolean }) 
       heroSlides: db.heroSlides ?? getDefaultHeroSlides(),
       stats,
       connectedClients: Math.max(1, sseClients.size),
+      syncVersion: currentSyncVersion,
+      isServerless: IS_VERCEL,
+      storageMode: storage.mode,
     };
   }
 
-  function emitFullSync(eventName: string, activity?: ActivityEvent) {
-    const payload = buildSyncPayload(eventName, activity);
+  async function emitFullSync(eventName: string, activity?: ActivityEvent) {
+    const payload = await buildSyncPayload(eventName, activity);
     broadcastEvent('sync', payload);
     return payload;
   }
 
   app.get('/api/events', (req: Request, res: Response) => {
+    if (IS_VERCEL) {
+      res.setHeader('Content-Type', 'text/event-stream');
+      res.setHeader('Cache-Control', 'no-cache, no-transform');
+      res.write(
+        `event: mode\ndata: ${JSON.stringify({
+          serverless: true,
+          storageMode: storage.mode,
+          syncVersion: currentSyncVersion,
+        })}\n\n`
+      );
+      res.end();
+      return;
+    }
+
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache');
     res.setHeader('Connection', 'keep-alive');
@@ -1813,6 +1984,31 @@ export function createApiApp(options?: { enableBackgroundScheduler?: boolean }) 
     });
   });
 
+  app.get(
+    '/api/sync',
+    asyncHandler(async (req: Request, res: Response) => {
+      res.setHeader('Cache-Control', 'no-store');
+      const clientVersionRaw = Number(req.query.version);
+      const clientVersion = Number.isFinite(clientVersionRaw) ? clientVersionRaw : 0;
+      if (clientVersion > 0 && clientVersion === currentSyncVersion) {
+        res.json({
+          changed: false,
+          version: currentSyncVersion,
+          connectedClients: Math.max(1, sseClients.size),
+          isServerless: IS_VERCEL,
+          storageMode: storage.mode,
+        });
+        return;
+      }
+      const payload = await buildSyncPayload('sync:poll', undefined, { skipSave: true });
+      res.json({
+        changed: true,
+        version: currentSyncVersion,
+        sync: payload,
+      });
+    })
+  );
+
   app.get('/api/auth/admin-status', (_req: Request, res: Response) => {
     const cfg = getAdminAuthConfig(db);
     res.json({
@@ -1821,39 +2017,42 @@ export function createApiApp(options?: { enableBackgroundScheduler?: boolean }) 
     });
   });
 
-  app.post('/api/auth/admin-setup', (req: Request, res: Response) => {
-    const cfg = getAdminAuthConfig(db);
-    if (cfg.source !== 'unconfigured') {
-      res.status(409).json({
-        error: 'Akun admin sudah dikonfigurasi. Silakan masuk melalui menu Login Admin.',
-      });
-      return;
-    }
+  app.post(
+    '/api/auth/admin-setup',
+    asyncHandler(async (req: Request, res: Response) => {
+      const cfg = getAdminAuthConfig(db);
+      if (cfg.source !== 'unconfigured') {
+        res.status(409).json({
+          error: 'Akun admin sudah dikonfigurasi. Silakan masuk melalui menu Login Admin.',
+        });
+        return;
+      }
 
-    const rawUsername = typeof req.body?.username === 'string' ? req.body.username.trim() : '';
-    const rawPassword = typeof req.body?.password === 'string' ? req.body.password : '';
+      const rawUsername = typeof req.body?.username === 'string' ? req.body.username.trim() : '';
+      const rawPassword = typeof req.body?.password === 'string' ? req.body.password : '';
 
-    if (rawUsername.length < 3 || rawUsername.length > 64) {
-      res.status(400).json({ error: 'Username admin harus terdiri dari 3 hingga 64 karakter.' });
-      return;
-    }
-    if (rawPassword.length < 6 || rawPassword.length > 128) {
-      res.status(400).json({ error: 'Password admin harus terdiri dari 6 hingga 128 karakter.' });
-      return;
-    }
+      if (rawUsername.length < 3 || rawUsername.length > 64) {
+        res.status(400).json({ error: 'Username admin harus terdiri dari 3 hingga 64 karakter.' });
+        return;
+      }
+      if (rawPassword.length < 6 || rawPassword.length > 128) {
+        res.status(400).json({ error: 'Password admin harus terdiri dari 6 hingga 128 karakter.' });
+        return;
+      }
 
-    const salt = crypto.randomBytes(16).toString('hex');
-    const passwordHash = hashAdminPassword(rawPassword, salt);
-    db.adminCredential = {
-      username: rawUsername,
-      passwordHash,
-      salt,
-      updatedAt: new Date().toISOString(),
-    };
-    saveDatabase(db);
+      const salt = crypto.randomBytes(16).toString('hex');
+      const passwordHash = hashAdminPassword(rawPassword, salt);
+      db.adminCredential = {
+        username: rawUsername,
+        passwordHash,
+        salt,
+        updatedAt: new Date().toISOString(),
+      };
+      await persistDatabase();
 
-    res.status(201).json(issueAdminSessionResponse(rawUsername));
-  });
+      res.status(201).json(issueAdminSessionResponse(rawUsername));
+    })
+  );
 
   app.post('/api/auth/admin-login', (req: Request, res: Response) => {
     const cfg = getAdminAuthConfig(db);
@@ -1936,68 +2135,71 @@ export function createApiApp(options?: { enableBackgroundScheduler?: boolean }) 
     return `AGT-2026-${String(maxNum + 1).padStart(3, '0')}`;
   }
 
-  app.post('/api/auth/member-register', (req: Request, res: Response) => {
-    const name = sanitizeText(req.body?.name, 80);
-    const email = sanitizeText(req.body?.email, 100).toLowerCase();
-    const department = sanitizeText(req.body?.department, 80) || 'Umum';
-    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+  app.post(
+    '/api/auth/member-register',
+    asyncHandler(async (req: Request, res: Response) => {
+      const name = sanitizeText(req.body?.name, 80);
+      const email = sanitizeText(req.body?.email, 100).toLowerCase();
+      const department = sanitizeText(req.body?.department, 80) || 'Umum';
+      const password = typeof req.body?.password === 'string' ? req.body.password : '';
 
-    if (name.length < 2) {
-      res.status(400).json({ error: 'Nama lengkap minimal 2 karakter.' });
-      return;
-    }
-    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
-      res.status(400).json({ error: 'Format alamat email tidak valid.' });
-      return;
-    }
-    if (password.length < 6 || password.length > 128) {
-      res.status(400).json({ error: 'Kata sandi harus terdiri dari 6 hingga 128 karakter.' });
-      return;
-    }
-    if (db.members.some((m) => m.email.toLowerCase() === email)) {
-      res.status(409).json({
-        error: 'Email tersebut sudah terdaftar. Silakan masuk melalui menu Login Anggota.',
+      if (name.length < 2) {
+        res.status(400).json({ error: 'Nama lengkap minimal 2 karakter.' });
+        return;
+      }
+      if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+        res.status(400).json({ error: 'Format alamat email tidak valid.' });
+        return;
+      }
+      if (password.length < 6 || password.length > 128) {
+        res.status(400).json({ error: 'Kata sandi harus terdiri dari 6 hingga 128 karakter.' });
+        return;
+      }
+      if (db.members.some((m) => m.email.toLowerCase() === email)) {
+        res.status(409).json({
+          error: 'Email tersebut sudah terdaftar. Silakan masuk melalui menu Login Anggota.',
+        });
+        return;
+      }
+
+      const memberCode = generateNextMemberCode();
+      const newMember: Member = {
+        id: `mem-${crypto.randomUUID().slice(0, 8)}`,
+        memberCode,
+        name,
+        email,
+        department,
+        status: 'active',
+        bookmarkIds: [],
+        joinedAt: new Date().toISOString(),
+      };
+
+      const salt = crypto.randomBytes(16).toString('hex');
+      const passwordHash = hashAdminPassword(password, salt);
+
+      db.members.unshift(newMember);
+      if (!db.memberCredentials) db.memberCredentials = {};
+      db.memberCredentials[newMember.id] = {
+        passwordHash,
+        salt,
+        updatedAt: new Date().toISOString(),
+      };
+
+      const activity = recordActivity(
+        'member:created',
+        newMember.name,
+        'member',
+        `Pendaftaran anggota mandiri: ${newMember.name}`,
+        `${newMember.memberCode} · ${newMember.department}`
+      );
+      const sync = await emitFullSync('member:registered', activity);
+      res.status(201).json({
+        session: issueMemberSessionResponse(newMember),
+        member: newMember,
+        sync,
       });
-      return;
-    }
-
-    const memberCode = generateNextMemberCode();
-    const newMember: Member = {
-      id: `mem-${crypto.randomUUID().slice(0, 8)}`,
-      memberCode,
-      name,
-      email,
-      department,
-      status: 'active',
-      bookmarkIds: [],
-      joinedAt: new Date().toISOString(),
-    };
-
-    const salt = crypto.randomBytes(16).toString('hex');
-    const passwordHash = hashAdminPassword(password, salt);
-
-    db.members.unshift(newMember);
-    if (!db.memberCredentials) db.memberCredentials = {};
-    db.memberCredentials[newMember.id] = {
-      passwordHash,
-      salt,
-      updatedAt: new Date().toISOString(),
-    };
-
-    const activity = recordActivity(
-      'member:created',
-      newMember.name,
-      'member',
-      `Pendaftaran anggota mandiri: ${newMember.name}`,
-      `${newMember.memberCode} · ${newMember.department}`
-    );
-    const sync = emitFullSync('member:registered', activity);
-    res.status(201).json({
-      session: issueMemberSessionResponse(newMember),
-      member: newMember,
-      sync,
-    });
-  });
+    })
+  );
 
   app.post('/api/auth/member-login', (req: Request, res: Response) => {
     const identifier = sanitizeText(req.body?.identifier, 120).toLowerCase();
@@ -2051,58 +2253,61 @@ export function createApiApp(options?: { enableBackgroundScheduler?: boolean }) 
     res.json({ session: issueMemberSessionResponse(member) });
   });
 
-  app.post('/api/auth/member-activate', (req: Request, res: Response) => {
-    const email = sanitizeText(req.body?.email, 100).toLowerCase();
-    const memberCode = sanitizeText(req.body?.memberCode, 32).toUpperCase();
-    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+  app.post(
+    '/api/auth/member-activate',
+    asyncHandler(async (req: Request, res: Response) => {
+      const email = sanitizeText(req.body?.email, 100).toLowerCase();
+      const memberCode = sanitizeText(req.body?.memberCode, 32).toUpperCase();
+      const password = typeof req.body?.password === 'string' ? req.body.password : '';
 
-    if (!email || !memberCode) {
-      res.status(400).json({ error: 'Email dan kode anggota (contoh: AGT-2026-001) wajib diisi.' });
-      return;
-    }
-    if (password.length < 6 || password.length > 128) {
-      res.status(400).json({ error: 'Kata sandi baru minimal 6 karakter.' });
-      return;
-    }
+      if (!email || !memberCode) {
+        res.status(400).json({ error: 'Email dan kode anggota (contoh: AGT-2026-001) wajib diisi.' });
+        return;
+      }
+      if (password.length < 6 || password.length > 128) {
+        res.status(400).json({ error: 'Kata sandi baru minimal 6 karakter.' });
+        return;
+      }
 
-    const member = db.members.find(
-      (m) =>
-        m.email.toLowerCase() === email &&
-        m.memberCode.toUpperCase() === memberCode
-    );
-    if (!member) {
-      res.status(404).json({
-        error: 'Kombinasi email dan kode anggota tidak cocok dengan data keanggotaan.',
-      });
-      return;
-    }
+      const member = db.members.find(
+        (m) =>
+          m.email.toLowerCase() === email &&
+          m.memberCode.toUpperCase() === memberCode
+      );
+      if (!member) {
+        res.status(404).json({
+          error: 'Kombinasi email dan kode anggota tidak cocok dengan data keanggotaan.',
+        });
+        return;
+      }
 
-    if (db.memberCredentials?.[member.id]) {
-      res.status(409).json({
-        error: 'Akun anggota ini sudah aktif memiliki kata sandi. Silakan masuk melalui Login Anggota.',
-      });
-      return;
-    }
+      if (db.memberCredentials?.[member.id]) {
+        res.status(409).json({
+          error: 'Akun anggota ini sudah aktif memiliki kata sandi. Silakan masuk melalui Login Anggota.',
+        });
+        return;
+      }
 
-    if (member.status === 'suspended') {
-      res.status(403).json({
-        error: 'Status keanggotaan Anda sedang ditangguhkan. Hubungi pustakawan admin.',
-      });
-      return;
-    }
+      if (member.status === 'suspended') {
+        res.status(403).json({
+          error: 'Status keanggotaan Anda sedang ditangguhkan. Hubungi pustakawan admin.',
+        });
+        return;
+      }
 
-    const salt = crypto.randomBytes(16).toString('hex');
-    const passwordHash = hashAdminPassword(password, salt);
-    if (!db.memberCredentials) db.memberCredentials = {};
-    db.memberCredentials[member.id] = {
-      passwordHash,
-      salt,
-      updatedAt: new Date().toISOString(),
-    };
-    saveDatabase(db);
+      const salt = crypto.randomBytes(16).toString('hex');
+      const passwordHash = hashAdminPassword(password, salt);
+      if (!db.memberCredentials) db.memberCredentials = {};
+      db.memberCredentials[member.id] = {
+        passwordHash,
+        salt,
+        updatedAt: new Date().toISOString(),
+      };
+      await persistDatabase();
 
-    res.json({ session: issueMemberSessionResponse(member) });
-  });
+      res.json({ session: issueMemberSessionResponse(member) });
+    })
+  );
 
   app.post('/api/auth/session', (_req: Request, res: Response) => {
     res.status(403).json({
@@ -2111,7 +2316,10 @@ export function createApiApp(options?: { enableBackgroundScheduler?: boolean }) 
   });
 
   app.get('/api/bootstrap', (_req: Request, res: Response) => {
-    const stats = computeStatistics(db);
+    res.setHeader('Cache-Control', 'no-store');
+    const stats = computeStatistics(db, {
+      syncLocalPdfFs: storage.mode === 'local-fs',
+    });
     res.json({
       books: db.books,
       members: db.members,
@@ -2124,20 +2332,98 @@ export function createApiApp(options?: { enableBackgroundScheduler?: boolean }) 
       heroSlides: db.heroSlides ?? getDefaultHeroSlides(),
       stats,
       connectedClients: Math.max(1, sseClients.size),
+      syncVersion: currentSyncVersion,
+      isServerless: IS_VERCEL,
+      storageMode: storage.mode,
     });
   });
 
+  // Cover Image Delivery & Upload
+  app.get(
+    '/api/cover-images/:fileName',
+    asyncHandler(async (req: Request, res: Response) => {
+      const safeName = resolveCoverFileName(req.params.fileName);
+      if (!safeName) {
+        res.status(404).json({ error: 'Sampul buku tidak ditemukan.' });
+        return;
+      }
+      const asset = await storage.getCoverImage(safeName);
+      if (!asset) {
+        res.status(404).json({ error: 'Sampul buku tidak ditemukan.' });
+        return;
+      }
+      res.setHeader('Content-Type', asset.mime);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+      res.send(asset.buffer);
+    })
+  );
+
+  app.post(
+    '/api/books/cover-upload',
+    express.raw({
+      type: ['image/jpeg', 'image/jpg', 'image/png', 'image/webp'],
+      limit: '5mb',
+    }),
+    express.json({ limit: '6mb' }),
+    requireAuth,
+    requireAdmin,
+    asyncHandler(async (req: AuthenticatedRequest, res: Response) => {
+      let imageBuffer: Buffer | null = null;
+      if (Buffer.isBuffer(req.body)) {
+        imageBuffer = req.body;
+      } else if (typeof req.body?.coverDataUrl === 'string') {
+        const decoded = decodeImageDataUrl(req.body.coverDataUrl);
+        if (decoded) {
+          imageBuffer = decoded.buffer;
+        }
+      }
+
+      if (!imageBuffer || imageBuffer.length < 32 || imageBuffer.length > MAX_COVER_IMAGE_BYTES) {
+        res.status(400).json({
+          error: 'Ukuran gambar sampul tidak valid atau melebihi batas maksimal 4 MB.',
+        });
+        return;
+      }
+
+      const detected = detectImageFormatFromBuffer(imageBuffer);
+      if (!detected) {
+        res.status(400).json({
+          error: 'Format sampul tidak didukung. Gunakan gambar JPG, PNG, atau WEBP asli.',
+        });
+        return;
+      }
+
+      const fileName = `cov-${crypto.randomUUID().slice(0, 12)}.${detected.ext}`;
+      const coverUrl = await storage.saveCoverImage(fileName, imageBuffer, detected.mime);
+      res.status(201).json({
+        coverUrl,
+        size: imageBuffer.length,
+        mime: detected.mime,
+      });
+    })
+  );
+
   // Homepage Gallery Image Delivery & Admin Management
-  app.get('/api/gallery-images/:fileName', (req: Request, res: Response) => {
-    const filePath = resolveGalleryFilePath(req.params.fileName);
-    if (!filePath || !fs.existsSync(filePath)) {
-      res.status(404).json({ error: 'Foto galeri tidak ditemukan.' });
-      return;
-    }
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Cache-Control', 'public, max-age=86400');
-    res.sendFile(filePath);
-  });
+  app.get(
+    '/api/gallery-images/:fileName',
+    asyncHandler(async (req: Request, res: Response) => {
+      const safeName = resolveGalleryFileName(req.params.fileName);
+      if (!safeName) {
+        res.status(404).json({ error: 'Foto galeri tidak ditemukan.' });
+        return;
+      }
+      const asset = await storage.getGalleryImage(safeName);
+      if (!asset) {
+        res.status(404).json({ error: 'Foto galeri tidak ditemukan.' });
+        return;
+      }
+      res.setHeader('Content-Type', asset.mime);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+      res.send(asset.buffer);
+    })
+  );
 
   app.post(
     '/api/gallery/upload',
@@ -2148,7 +2434,7 @@ export function createApiApp(options?: { enableBackgroundScheduler?: boolean }) 
     express.json({ limit: '10mb' }),
     requireAuth,
     requireAdmin,
-    (req: AuthenticatedRequest, res: Response) => {
+    asyncHandler(async (req: AuthenticatedRequest, res: Response) => {
       let imageBuffer: Buffer | null = null;
       if (Buffer.isBuffer(req.body)) {
         imageBuffer = req.body;
@@ -2177,28 +2463,14 @@ export function createApiApp(options?: { enableBackgroundScheduler?: boolean }) 
       }
 
       const fileName = `gal-${crypto.randomUUID().slice(0, 12)}.${detected.ext}`;
-      const targetPath = resolveGalleryFilePath(fileName);
-      if (!targetPath) {
-        res.status(500).json({ error: 'Gagal menyiapkan jalur penyimpanan foto galeri.' });
-        return;
-      }
-
-      try {
-        fs.mkdirSync(GALLERY_DIR, { recursive: true });
-        const tempPath = `${targetPath}.${crypto.randomUUID().slice(0, 8)}.tmp`;
-        fs.writeFileSync(tempPath, imageBuffer);
-        fs.renameSync(tempPath, targetPath);
-      } catch {
-        res.status(500).json({ error: 'Gagal menyimpan foto galeri ke server.' });
-        return;
-      }
+      const imageUrl = await storage.saveGalleryImage(fileName, imageBuffer, detected.mime);
 
       res.status(201).json({
-        imageUrl: `/api/gallery-images/${fileName}`,
+        imageUrl,
         size: imageBuffer.length,
         mime: detected.mime,
       });
-    }
+    })
   );
 
   app.put(
@@ -2206,7 +2478,7 @@ export function createApiApp(options?: { enableBackgroundScheduler?: boolean }) 
     express.json({ limit: '4mb' }),
     requireAuth,
     requireAdmin,
-    (req: AuthenticatedRequest, res: Response) => {
+    asyncHandler(async (req: AuthenticatedRequest, res: Response) => {
       const rawSlides = req.body?.slides;
       if (!Array.isArray(rawSlides) || rawSlides.length === 0) {
         res.status(400).json({ error: 'Galeri beranda wajib memiliki minimal 1 foto slide.' });
@@ -2245,7 +2517,6 @@ export function createApiApp(options?: { enableBackgroundScheduler?: boolean }) 
 
       db.heroSlides = validatedSlides;
 
-      // Clean up orphaned uploaded gallery files that are no longer referenced
       const usedGalleryFiles = new Set(
         validatedSlides
           .map((s) => s.imageUrl)
@@ -2253,14 +2524,10 @@ export function createApiApp(options?: { enableBackgroundScheduler?: boolean }) 
           .map((u) => u.slice('/api/gallery-images/'.length))
       );
       try {
-        if (fs.existsSync(GALLERY_DIR)) {
-          for (const existingFile of fs.readdirSync(GALLERY_DIR)) {
-            if (!usedGalleryFiles.has(existingFile)) {
-              const orphanPath = resolveGalleryFilePath(existingFile);
-              if (orphanPath && fs.existsSync(orphanPath)) {
-                fs.unlinkSync(orphanPath);
-              }
-            }
+        const existingFiles = await storage.listGalleryImages();
+        for (const existingFile of existingFiles) {
+          if (!usedGalleryFiles.has(existingFile)) {
+            await storage.deleteGalleryImage(existingFile);
           }
         }
       } catch {
@@ -2274,193 +2541,349 @@ export function createApiApp(options?: { enableBackgroundScheduler?: boolean }) 
         `Memperbarui galeri foto beranda (${validatedSlides.length} slide)`,
         validatedSlides.map((s) => s.caption).slice(0, 3).join(' · ')
       );
-      const sync = emitFullSync('gallery:updated', activity);
+      const sync = await emitFullSync('gallery:updated', activity);
       res.json({ heroSlides: db.heroSlides, sync });
-    }
+    })
   );
 
-  app.post('/api/gallery/reset', requireAuth, requireAdmin, (req: AuthenticatedRequest, res: Response) => {
-    db.heroSlides = getDefaultHeroSlides();
-    try {
-      if (fs.existsSync(GALLERY_DIR)) {
-        for (const existingFile of fs.readdirSync(GALLERY_DIR)) {
-          const orphanPath = resolveGalleryFilePath(existingFile);
-          if (orphanPath && fs.existsSync(orphanPath)) {
-            fs.unlinkSync(orphanPath);
-          }
+  app.post(
+    '/api/gallery/reset',
+    requireAuth,
+    requireAdmin,
+    asyncHandler(async (req: AuthenticatedRequest, res: Response) => {
+      db.heroSlides = getDefaultHeroSlides();
+      try {
+        const existingFiles = await storage.listGalleryImages();
+        for (const existingFile of existingFiles) {
+          await storage.deleteGalleryImage(existingFile);
         }
+      } catch {
+        // Ignore cleanup error
       }
-    } catch {
-      // Ignore cleanup error
-    }
-    const activity = recordActivity(
-      'gallery:updated',
-      req.session!.name,
-      'admin',
-      'Memulihkan galeri foto bawaan beranda (5 slide)',
-      'Galeri arsitektur & ruang baca Kazyfi Library'
-    );
-    const sync = emitFullSync('gallery:updated', activity);
-    res.json({ heroSlides: db.heroSlides, sync });
-  });
+      const activity = recordActivity(
+        'gallery:updated',
+        req.session!.name,
+        'admin',
+        'Memulihkan galeri foto bawaan beranda (5 slide)',
+        'Galeri arsitektur & ruang baca Kazyfi Library'
+      );
+      const sync = await emitFullSync('gallery:updated', activity);
+      res.json({ heroSlides: db.heroSlides, sync });
+    })
+  );
 
-  app.post('/api/books', requireAuth, requireAdmin, (req: AuthenticatedRequest, res: Response) => {
-    const title = sanitizeText(req.body.title, 140);
-    const author = sanitizeText(req.body.author, 100);
-    const publisher = sanitizeText(req.body.publisher, 100) || 'Penerbit Nasional';
-    const isbn = sanitizeText(req.body.isbn, 32);
-    const shelfCode = sanitizeText(req.body.shelfCode, 24) || 'RAK-UMUM';
-    const synopsis =
-      sanitizeText(req.body.synopsis, 600) ||
-      'Koleksi pustaka terkurasi yang tersedia untuk peminjaman anggota Kazyfi Library.';
-    const sampleExcerpt =
-      sanitizeText(req.body.sampleExcerpt, 800) ||
-      `Cuplikan Pembuka — ${title}: ${synopsis}`;
-    const rawBarcode = sanitizeText(req.body.barcodeCode, 48).replace(/[^a-zA-Z0-9-]/g, '').toUpperCase();
-    const barcodeCode = rawBarcode || isbn.replace(/[^0-9A-Za-z]/g, '').toUpperCase();
-    const category = VALID_CATEGORIES.includes(req.body.category)
-      ? (req.body.category as BookCategory)
-      : 'Teknologi & Data';
-    const yearNum = Number(req.body.year);
-    const year = Number.isFinite(yearNum) && yearNum >= 1900 && yearNum <= 2030 ? Math.round(yearNum) : 2025;
-    const copiesNum = Number(req.body.totalCopies);
-    const totalCopies =
-      Number.isFinite(copiesNum) && copiesNum >= 1 && copiesNum <= 100 ? Math.round(copiesNum) : 1;
+  app.post(
+    '/api/books',
+    requireAuth,
+    requireAdmin,
+    asyncHandler(async (req: AuthenticatedRequest, res: Response) => {
+      const title = sanitizeText(req.body.title, 140);
+      const author = sanitizeText(req.body.author, 100);
+      const publisher = sanitizeText(req.body.publisher, 100) || 'Penerbit Nasional';
+      const isbn = sanitizeText(req.body.isbn, 32);
+      const shelfCode = sanitizeText(req.body.shelfCode, 24) || 'RAK-UMUM';
+      const synopsis =
+        sanitizeText(req.body.synopsis, 600) ||
+        'Koleksi pustaka terkurasi yang tersedia untuk peminjaman anggota Kazyfi Library.';
+      const sampleExcerpt =
+        sanitizeText(req.body.sampleExcerpt, 800) ||
+        `Cuplikan Pembuka — ${title}: ${synopsis}`;
+      const rawBarcode = sanitizeText(req.body.barcodeCode, 48).replace(/[^a-zA-Z0-9-]/g, '').toUpperCase();
+      const barcodeCode = rawBarcode || isbn.replace(/[^0-9A-Za-z]/g, '').toUpperCase();
+      const category = VALID_CATEGORIES.includes(req.body.category)
+        ? (req.body.category as BookCategory)
+        : 'Teknologi & Data';
+      const yearNum = Number(req.body.year);
+      const year = Number.isFinite(yearNum) && yearNum >= 1900 && yearNum <= 2030 ? Math.round(yearNum) : 2025;
+      const copiesNum = Number(req.body.totalCopies);
+      const totalCopies =
+        Number.isFinite(copiesNum) && copiesNum >= 1 && copiesNum <= 100 ? Math.round(copiesNum) : 1;
 
-    if (!title || !author || !isbn) {
-      res.status(400).json({ error: 'Judul, penulis, dan ISBN wajib diisi.' });
-      return;
-    }
-
-    let resolvedCoverUrl = DEFAULT_COVER_BY_CATEGORY[category];
-    if (typeof req.body.coverUrl === 'string' && req.body.coverUrl.trim() !== '') {
-      const validCover = sanitizeBookCoverUrl(req.body.coverUrl);
-      if (!validCover) {
-        res.status(400).json({
-          error: 'Cover buku harus berupa gambar PNG/JPG/WEBP yang valid atau URL https:// yang sah.',
-        });
+      if (!title || !author || !isbn) {
+        res.status(400).json({ error: 'Judul, penulis, dan ISBN wajib diisi.' });
         return;
       }
-      resolvedCoverUrl = validCover;
-    }
 
-    const newBook: Book = {
-      id: `bk-${crypto.randomUUID().slice(0, 8)}`,
-      isbn,
-      title,
-      author,
-      publisher,
-      year,
-      category,
-      shelfCode,
-      totalCopies,
-      availableCopies: totalCopies,
-      coverUrl: resolvedCoverUrl,
-      synopsis,
-      sampleExcerpt,
-      barcodeCode,
-      borrowCount: 0,
-      ratingAvg: 0,
-      ratingCount: 0,
-      createdAt: new Date().toISOString(),
-    };
-
-    db.books.unshift(newBook);
-    const activity = recordActivity(
-      'book:created',
-      req.session!.name,
-      'admin',
-      `Menambahkan koleksi baru: ${newBook.title}`,
-      `${newBook.totalCopies} eksemplar · ${newBook.category}`
-    );
-    const sync = emitFullSync('book:created', activity);
-    res.status(201).json({ book: newBook, sync });
-  });
-
-  app.put('/api/books/:id', requireAuth, requireAdmin, (req: AuthenticatedRequest, res: Response) => {
-    const book = db.books.find((b) => b.id === req.params.id);
-    if (!book) {
-      res.status(404).json({ error: 'Buku tidak ditemukan.' });
-      return;
-    }
-
-    const activeLoansCount = db.loans.filter(
-      (l) => l.bookId === book.id && (l.status === 'active' || l.status === 'overdue')
-    ).length;
-
-    const title = sanitizeText(req.body.title, 140) || book.title;
-    const author = sanitizeText(req.body.author, 100) || book.author;
-    const publisher = sanitizeText(req.body.publisher, 100) || book.publisher;
-    const isbn = sanitizeText(req.body.isbn, 32) || book.isbn;
-    const shelfCode = sanitizeText(req.body.shelfCode, 24) || book.shelfCode;
-    const synopsis = sanitizeText(req.body.synopsis, 600) || book.synopsis;
-    const sampleExcerpt = sanitizeText(req.body.sampleExcerpt, 800) || book.sampleExcerpt;
-    const rawBarcode =
-      typeof req.body.barcodeCode === 'string'
-        ? sanitizeText(req.body.barcodeCode, 48).replace(/[^a-zA-Z0-9-]/g, '').toUpperCase()
-        : undefined;
-    const category = VALID_CATEGORIES.includes(req.body.category)
-      ? (req.body.category as BookCategory)
-      : book.category;
-    const yearNum = Number(req.body.year);
-    const year = Number.isFinite(yearNum) && yearNum >= 1900 && yearNum <= 2030 ? Math.round(yearNum) : book.year;
-
-    const copiesNum = Number(req.body.totalCopies);
-    const requestedCopies =
-      Number.isFinite(copiesNum) && copiesNum >= 1 && copiesNum <= 100
-        ? Math.round(copiesNum)
-        : book.totalCopies;
-
-    if (requestedCopies < activeLoansCount) {
-      res.status(400).json({
-        error: `Jumlah total salinan tidak boleh kurang dari jumlah yang sedang dipinjam (${activeLoansCount}).`,
-      });
-      return;
-    }
-
-    let nextCoverUrl = book.coverUrl;
-    if (typeof req.body.coverUrl === 'string') {
-      const trimmedCover = req.body.coverUrl.trim();
-      if (!trimmedCover) {
-        nextCoverUrl = DEFAULT_COVER_BY_CATEGORY[category];
-      } else {
-        const validCover = sanitizeBookCoverUrl(trimmedCover);
+      const bookId = `bk-${crypto.randomUUID().slice(0, 8)}`;
+      let resolvedCoverUrl = DEFAULT_COVER_BY_CATEGORY[category];
+      if (typeof req.body.coverUrl === 'string' && req.body.coverUrl.trim() !== '') {
+        const validCover = sanitizeBookCoverUrl(req.body.coverUrl);
         if (!validCover) {
           res.status(400).json({
             error: 'Cover buku harus berupa gambar PNG/JPG/WEBP yang valid atau URL https:// yang sah.',
           });
           return;
         }
-        nextCoverUrl = validCover;
+        if (validCover.startsWith('data:image/')) {
+          const decoded = decodeImageDataUrl(validCover);
+          if (!decoded) {
+            res.status(400).json({
+              error: 'Gambar cover tidak valid atau melebihi batas ukuran.',
+            });
+            return;
+          }
+          const coverFileName = `cov-${bookId}-${crypto.randomUUID().slice(0, 8)}.${decoded.ext}`;
+          resolvedCoverUrl = await storage.saveCoverImage(
+            coverFileName,
+            decoded.buffer,
+            decoded.mime
+          );
+        } else {
+          resolvedCoverUrl = validCover;
+        }
       }
-    }
 
-    book.title = title;
-    book.author = author;
-    book.publisher = publisher;
-    book.isbn = isbn;
-    book.shelfCode = shelfCode;
-    book.synopsis = synopsis;
-    book.sampleExcerpt = sampleExcerpt;
-    if (rawBarcode !== undefined) {
-      book.barcodeCode = rawBarcode || isbn.replace(/[^0-9A-Za-z]/g, '').toUpperCase();
-    }
-    book.category = category;
-    book.year = year;
-    book.coverUrl = nextCoverUrl;
-    book.totalCopies = requestedCopies;
-    book.availableCopies = requestedCopies - activeLoansCount;
+      const newBook: Book = {
+        id: bookId,
+        isbn,
+        title,
+        author,
+        publisher,
+        year,
+        category,
+        shelfCode,
+        totalCopies,
+        availableCopies: totalCopies,
+        coverUrl: resolvedCoverUrl,
+        synopsis,
+        sampleExcerpt,
+        barcodeCode,
+        borrowCount: 0,
+        ratingAvg: 0,
+        ratingCount: 0,
+        createdAt: new Date().toISOString(),
+      };
 
-    const activity = recordActivity(
-      'book:updated',
-      req.session!.name,
-      'admin',
-      `Memperbarui data koleksi: ${book.title}`,
-      `Total ${book.totalCopies} salinan · Tersedia ${book.availableCopies}`
-    );
-    const sync = emitFullSync('book:updated', activity);
-    res.json({ book, sync });
-  });
+      db.books.unshift(newBook);
+      const activity = recordActivity(
+        'book:created',
+        req.session!.name,
+        'admin',
+        `Menambahkan koleksi baru: ${newBook.title}`,
+        `${newBook.totalCopies} eksemplar · ${newBook.category}`
+      );
+      const sync = await emitFullSync('book:created', activity);
+      res.status(201).json({ book: newBook, sync });
+    })
+  );
+
+  app.put(
+    '/api/books/:id',
+    requireAuth,
+    requireAdmin,
+    asyncHandler(async (req: AuthenticatedRequest, res: Response) => {
+      const book = db.books.find((b) => b.id === req.params.id);
+      if (!book) {
+        res.status(404).json({ error: 'Buku tidak ditemukan.' });
+        return;
+      }
+
+      const activeLoansCount = db.loans.filter(
+        (l) => l.bookId === book.id && (l.status === 'active' || l.status === 'overdue')
+      ).length;
+
+      const title = sanitizeText(req.body.title, 140) || book.title;
+      const author = sanitizeText(req.body.author, 100) || book.author;
+      const publisher = sanitizeText(req.body.publisher, 100) || book.publisher;
+      const isbn = sanitizeText(req.body.isbn, 32) || book.isbn;
+      const shelfCode = sanitizeText(req.body.shelfCode, 24) || book.shelfCode;
+      const synopsis = sanitizeText(req.body.synopsis, 600) || book.synopsis;
+      const sampleExcerpt = sanitizeText(req.body.sampleExcerpt, 800) || book.sampleExcerpt;
+      const rawBarcode =
+        typeof req.body.barcodeCode === 'string'
+          ? sanitizeText(req.body.barcodeCode, 48).replace(/[^a-zA-Z0-9-]/g, '').toUpperCase()
+          : undefined;
+      const category = VALID_CATEGORIES.includes(req.body.category)
+        ? (req.body.category as BookCategory)
+        : book.category;
+      const yearNum = Number(req.body.year);
+      const year = Number.isFinite(yearNum) && yearNum >= 1900 && yearNum <= 2030 ? Math.round(yearNum) : book.year;
+
+      const copiesNum = Number(req.body.totalCopies);
+      const requestedCopies =
+        Number.isFinite(copiesNum) && copiesNum >= 1 && copiesNum <= 100
+          ? Math.round(copiesNum)
+          : book.totalCopies;
+
+      if (requestedCopies < activeLoansCount) {
+        res.status(400).json({
+          error: `Jumlah total salinan tidak boleh kurang dari jumlah yang sedang dipinjam (${activeLoansCount}).`,
+        });
+        return;
+      }
+
+      const previousManagedCover = extractManagedCoverFileName(book.coverUrl);
+      let nextCoverUrl = book.coverUrl;
+      if (typeof req.body.coverUrl === 'string') {
+        const trimmedCover = req.body.coverUrl.trim();
+        if (!trimmedCover) {
+          nextCoverUrl = DEFAULT_COVER_BY_CATEGORY[category];
+        } else {
+          const validCover = sanitizeBookCoverUrl(trimmedCover);
+          if (!validCover) {
+            res.status(400).json({
+              error: 'Cover buku harus berupa gambar PNG/JPG/WEBP yang valid atau URL https:// yang sah.',
+            });
+            return;
+          }
+          if (validCover.startsWith('data:image/')) {
+            const decoded = decodeImageDataUrl(validCover);
+            if (!decoded) {
+              res.status(400).json({
+                error: 'Gambar cover tidak valid atau melebihi batas ukuran.',
+              });
+              return;
+            }
+            const coverFileName = `cov-${book.id}-${crypto.randomUUID().slice(0, 8)}.${decoded.ext}`;
+            nextCoverUrl = await storage.saveCoverImage(
+              coverFileName,
+              decoded.buffer,
+              decoded.mime
+            );
+          } else {
+            nextCoverUrl = validCover;
+          }
+        }
+      }
+
+      const nextManagedCover = extractManagedCoverFileName(nextCoverUrl);
+      if (previousManagedCover && previousManagedCover !== nextManagedCover) {
+        await storage.deleteCoverImage(previousManagedCover);
+      }
+
+      book.title = title;
+      book.author = author;
+      book.publisher = publisher;
+      book.isbn = isbn;
+      book.shelfCode = shelfCode;
+      book.synopsis = synopsis;
+      book.sampleExcerpt = sampleExcerpt;
+      if (rawBarcode !== undefined) {
+        book.barcodeCode = rawBarcode || isbn.replace(/[^0-9A-Za-z]/g, '').toUpperCase();
+      }
+      book.category = category;
+      book.year = year;
+      book.coverUrl = nextCoverUrl;
+      book.totalCopies = requestedCopies;
+      book.availableCopies = requestedCopies - activeLoansCount;
+
+      const activity = recordActivity(
+        'book:updated',
+        req.session!.name,
+        'admin',
+        `Memperbarui data koleksi: ${book.title}`,
+        `Total ${book.totalCopies} salinan · Tersedia ${book.availableCopies}`
+      );
+      const sync = await emitFullSync('book:updated', activity);
+      res.json({ book, sync });
+    })
+  );
+
+  // Chunked PDF upload endpoint (bypasses Vercel 4.5 MB single-request limit for PDFs up to 12 MB)
+  app.post(
+    '/api/books/:id/pdf/chunk',
+    express.raw({ type: ['application/octet-stream', 'application/pdf'], limit: '4mb' }),
+    requireAuth,
+    requireAdmin,
+    asyncHandler(async (req: AuthenticatedRequest, res: Response) => {
+      const book = db.books.find((b) => b.id === req.params.id);
+      if (!book) {
+        res.status(404).json({ error: 'Buku tidak ditemukan.' });
+        return;
+      }
+      if (!/^bk-[a-zA-Z0-9_-]{1,32}$/.test(book.id)) {
+        res.status(400).json({ error: 'ID koleksi tidak valid untuk penyimpanan PDF.' });
+        return;
+      }
+
+      const rawUploadId = req.headers['x-upload-id'];
+      const uploadId =
+        typeof rawUploadId === 'string' && /^[a-zA-Z0-9_-]{8,64}$/.test(rawUploadId.trim())
+          ? rawUploadId.trim()
+          : '';
+      const chunkIndex = Number(req.headers['x-chunk-index']);
+      const totalChunks = Number(req.headers['x-total-chunks']);
+
+      if (
+        !uploadId ||
+        !Number.isInteger(chunkIndex) ||
+        !Number.isInteger(totalChunks) ||
+        chunkIndex < 0 ||
+        totalChunks < 1 ||
+        totalChunks > 20 ||
+        chunkIndex >= totalChunks
+      ) {
+        res.status(400).json({ error: 'Metadata potongan unggahan PDF tidak valid.' });
+        return;
+      }
+
+      if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
+        res.status(400).json({ error: 'Potongan berkas PDF kosong.' });
+        return;
+      }
+
+      if (chunkIndex === 0) {
+        const headerPos = req.body.subarray(0, 64).indexOf('%PDF-');
+        if (headerPos === -1 || headerPos > 16) {
+          res.status(400).json({
+            error: 'Isi berkas tidak valid. Pastikan file merupakan dokumen PDF asli (%PDF-).',
+          });
+          return;
+        }
+      }
+
+      await storage.savePdfChunk(uploadId, chunkIndex, req.body);
+
+      if (chunkIndex < totalChunks - 1) {
+        res.json({ ok: true, completed: false, chunkIndex, totalChunks });
+        return;
+      }
+
+      const pdfBuffer = await storage.assemblePdfChunks(uploadId, totalChunks);
+      if (!pdfBuffer || pdfBuffer.length < 32 || pdfBuffer.length > MAX_PDF_BYTES) {
+        res.status(400).json({
+          error: 'Ukuran berkas PDF tidak valid atau melebihi batas maksimal 12 MB.',
+        });
+        return;
+      }
+
+      const headerPos = pdfBuffer.subarray(0, 64).indexOf('%PDF-');
+      if (headerPos === -1 || headerPos > 16) {
+        res.status(400).json({
+          error: 'Isi berkas tidak valid. Pastikan file merupakan dokumen PDF asli (%PDF-).',
+        });
+        return;
+      }
+
+      await storage.savePdf(book.id, pdfBuffer);
+
+      let rawFileName: unknown;
+      const headerName = req.headers['x-pdf-filename'];
+      if (typeof headerName === 'string' && headerName.trim()) {
+        try {
+          rawFileName = decodeURIComponent(headerName.trim());
+        } catch {
+          rawFileName = headerName.trim();
+        }
+      }
+
+      const displayName = sanitizePdfDisplayName(rawFileName, book.id);
+      book.hasPdf = true;
+      book.pdfFileName = displayName;
+      book.pdfFileSize = pdfBuffer.length;
+      book.pdfUpdatedAt = new Date().toISOString();
+
+      const activity = recordActivity(
+        'book:pdf-updated',
+        req.session!.name,
+        'admin',
+        `Mengunggah berkas PDF virtual: ${book.title}`,
+        `${displayName} · ${(pdfBuffer.length / 1024).toFixed(0)} KB`
+      );
+      const sync = await emitFullSync('book:pdf-updated', activity);
+      res.json({ ok: true, completed: true, book, sync });
+    })
+  );
 
   app.post(
     '/api/books/:id/pdf',
@@ -2468,15 +2891,14 @@ export function createApiApp(options?: { enableBackgroundScheduler?: boolean }) 
     express.json({ limit: '20mb' }),
     requireAuth,
     requireAdmin,
-    (req: AuthenticatedRequest, res: Response) => {
+    asyncHandler(async (req: AuthenticatedRequest, res: Response) => {
       const book = db.books.find((b) => b.id === req.params.id);
       if (!book) {
         res.status(404).json({ error: 'Buku tidak ditemukan.' });
         return;
       }
 
-      const pdfPath = resolveBookPdfPath(book.id);
-      if (!pdfPath) {
+      if (!/^bk-[a-zA-Z0-9_-]{1,32}$/.test(book.id)) {
         res.status(400).json({ error: 'ID koleksi tidak valid untuk penyimpanan PDF.' });
         return;
       }
@@ -2534,10 +2956,7 @@ export function createApiApp(options?: { enableBackgroundScheduler?: boolean }) 
       }
 
       try {
-        fs.mkdirSync(PDF_DIR, { recursive: true });
-        const tempPdfPath = `${pdfPath}.${crypto.randomUUID().slice(0, 8)}.tmp`;
-        fs.writeFileSync(tempPdfPath, pdfBuffer);
-        fs.renameSync(tempPdfPath, pdfPath);
+        await storage.savePdf(book.id, pdfBuffer);
       } catch {
         res.status(500).json({ error: 'Gagal menyimpan berkas PDF ke penyimpanan server.' });
         return;
@@ -2556,932 +2975,1045 @@ export function createApiApp(options?: { enableBackgroundScheduler?: boolean }) 
         `Mengunggah berkas PDF virtual: ${book.title}`,
         `${displayName} · ${(pdfBuffer.length / 1024).toFixed(0)} KB`
       );
-      const sync = emitFullSync('book:pdf-updated', activity);
+      const sync = await emitFullSync('book:pdf-updated', activity);
       res.json({ book, sync });
-    }
+    })
   );
 
-  app.delete('/api/books/:id/pdf', requireAuth, requireAdmin, (req: AuthenticatedRequest, res: Response) => {
-    const book = db.books.find((b) => b.id === req.params.id);
-    if (!book) {
-      res.status(404).json({ error: 'Buku tidak ditemukan.' });
-      return;
-    }
-
-    const pdfPath = resolveBookPdfPath(book.id);
-    if (pdfPath && fs.existsSync(pdfPath)) {
-      try {
-        fs.unlinkSync(pdfPath);
-      } catch {
-        // Ignore if already removed
-      }
-    }
-
-    book.hasPdf = false;
-    delete book.pdfFileName;
-    delete book.pdfFileSize;
-    delete book.pdfUpdatedAt;
-
-    const activity = recordActivity(
-      'book:pdf-updated',
-      req.session!.name,
-      'admin',
-      `Menghapus berkas PDF virtual: ${book.title}`,
-      `ISBN ${book.isbn}`
-    );
-    const sync = emitFullSync('book:pdf-updated', activity);
-    res.json({ book, sync });
-  });
-
-  app.get('/api/books/:id/pdf', requireAuth, (req: AuthenticatedRequest, res: Response) => {
-    const book = db.books.find((b) => b.id === req.params.id);
-    if (!book) {
-      res.status(404).json({ error: 'Buku tidak ditemukan.' });
-      return;
-    }
-
-    reconcileLoansAndBooks(db);
-
-    if (req.session!.role !== 'admin') {
-      const member = db.members.find((m) => m.id === req.session!.userId);
-      if (!member || member.status !== 'active') {
-        res.status(403).json({ error: 'Keanggotaan Anda tidak aktif atau ditangguhkan.' });
+  app.delete(
+    '/api/books/:id/pdf',
+    requireAuth,
+    requireAdmin,
+    asyncHandler(async (req: AuthenticatedRequest, res: Response) => {
+      const book = db.books.find((b) => b.id === req.params.id);
+      if (!book) {
+        res.status(404).json({ error: 'Buku tidak ditemukan.' });
         return;
       }
 
-      const hasApprovedActiveLoan = db.loans.some(
-        (l) =>
-          l.bookId === book.id &&
-          l.memberId === member.id &&
-          (l.status === 'active' || l.status === 'overdue')
+      await storage.deletePdf(book.id);
+
+      book.hasPdf = false;
+      delete book.pdfFileName;
+      delete book.pdfFileSize;
+      delete book.pdfUpdatedAt;
+
+      const activity = recordActivity(
+        'book:pdf-updated',
+        req.session!.name,
+        'admin',
+        `Menghapus berkas PDF virtual: ${book.title}`,
+        `ISBN ${book.isbn}`
       );
-      if (!hasApprovedActiveLoan) {
-        res.status(403).json({
-          error:
-            'Akses virtual ditolak. Pengajuan peminjaman buku harus disetujui (ACC) oleh petugas dan berstatus aktif.',
+      const sync = await emitFullSync('book:pdf-updated', activity);
+      res.json({ book, sync });
+    })
+  );
+
+  app.get(
+    '/api/books/:id/pdf',
+    requireAuth,
+    asyncHandler(async (req: AuthenticatedRequest, res: Response) => {
+      const book = db.books.find((b) => b.id === req.params.id);
+      if (!book) {
+        res.status(404).json({ error: 'Buku tidak ditemukan.' });
+        return;
+      }
+
+      reconcileLoansAndBooks(db, {
+        syncLocalPdfFs: storage.mode === 'local-fs',
+      });
+
+      if (req.session!.role !== 'admin') {
+        const member = db.members.find((m) => m.id === req.session!.userId);
+        if (!member || member.status !== 'active') {
+          res.status(403).json({ error: 'Keanggotaan Anda tidak aktif atau ditangguhkan.' });
+          return;
+        }
+
+        const hasApprovedActiveLoan = db.loans.some(
+          (l) =>
+            l.bookId === book.id &&
+            l.memberId === member.id &&
+            (l.status === 'active' || l.status === 'overdue')
+        );
+        if (!hasApprovedActiveLoan) {
+          res.status(403).json({
+            error:
+              'Akses virtual ditolak. Pengajuan peminjaman buku harus disetujui (ACC) oleh petugas dan berstatus aktif.',
+          });
+          return;
+        }
+      }
+
+      let pdfBuffer = await storage.getPdf(book.id);
+      if (
+        !pdfBuffer &&
+        book.hasPdf &&
+        (FLAGSHIP_SAMPLE_PDF_IDS as readonly string[]).includes(book.id)
+      ) {
+        pdfBuffer = createSampleBookPdfBuffer(book);
+        await storage.savePdf(book.id, pdfBuffer).catch(() => {});
+      }
+
+      if (!pdfBuffer) {
+        res.status(404).json({
+          error: 'Berkas PDF untuk koleksi ini belum diunggah oleh petugas pustaka.',
         });
         return;
       }
-    }
 
-    const pdfPath = resolveBookPdfPath(book.id);
-    if (!pdfPath || !fs.existsSync(pdfPath)) {
-      res.status(404).json({
-        error: 'Berkas PDF untuk koleksi ini belum diunggah oleh petugas pustaka.',
-      });
-      return;
-    }
+      const downloadName = sanitizePdfDisplayName(book.pdfFileName, book.id).replace(/"/g, '');
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader('Content-Disposition', `inline; filename="${downloadName}"`);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cache-Control', 'no-store');
+      res.send(pdfBuffer);
+    })
+  );
 
-    const downloadName = sanitizePdfDisplayName(book.pdfFileName, book.id).replace(/"/g, '');
-    res.setHeader('Content-Type', 'application/pdf');
-    res.setHeader('Content-Disposition', `inline; filename="${downloadName}"`);
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Cache-Control', 'no-store');
-    res.sendFile(pdfPath);
-  });
-
-  app.delete('/api/books/:id', requireAuth, requireAdmin, (req: AuthenticatedRequest, res: Response) => {
-    const idx = db.books.findIndex((b) => b.id === req.params.id);
-    if (idx === -1) {
-      res.status(404).json({ error: 'Buku tidak ditemukan.' });
-      return;
-    }
-
-    const book = db.books[idx];
-    const hasOpenLoan = db.loans.some(
-      (l) =>
-        l.bookId === book.id &&
-        (l.status === 'pending_approval' || l.status === 'active' || l.status === 'overdue')
-    );
-    if (hasOpenLoan) {
-      res.status(400).json({
-        error: 'Buku tidak dapat dihapus karena masih memiliki peminjaman aktif atau pengajuan menunggu ACC.',
-      });
-      return;
-    }
-
-    const pdfPath = resolveBookPdfPath(book.id);
-    if (pdfPath && fs.existsSync(pdfPath)) {
-      try {
-        fs.unlinkSync(pdfPath);
-      } catch {
-        // Ignore cleanup failure
+  app.delete(
+    '/api/books/:id',
+    requireAuth,
+    requireAdmin,
+    asyncHandler(async (req: AuthenticatedRequest, res: Response) => {
+      const idx = db.books.findIndex((b) => b.id === req.params.id);
+      if (idx === -1) {
+        res.status(404).json({ error: 'Buku tidak ditemukan.' });
+        return;
       }
-    }
 
-    db.books.splice(idx, 1);
-    const activity = recordActivity(
-      'book:deleted',
-      req.session!.name,
-      'admin',
-      `Menghapus koleksi: ${book.title}`,
-      `ISBN ${book.isbn}`
-    );
-    const sync = emitFullSync('book:deleted', activity);
-    res.json({ deletedId: book.id, sync });
-  });
+      const book = db.books[idx];
+      const hasOpenLoan = db.loans.some(
+        (l) =>
+          l.bookId === book.id &&
+          (l.status === 'pending_approval' || l.status === 'active' || l.status === 'overdue')
+      );
+      if (hasOpenLoan) {
+        res.status(400).json({
+          error: 'Buku tidak dapat dihapus karena masih memiliki peminjaman aktif atau pengajuan menunggu ACC.',
+        });
+        return;
+      }
+
+      await storage.deletePdf(book.id);
+      const managedCover = extractManagedCoverFileName(book.coverUrl);
+      if (managedCover) {
+        await storage.deleteCoverImage(managedCover);
+      }
+
+      db.books.splice(idx, 1);
+      const activity = recordActivity(
+        'book:deleted',
+        req.session!.name,
+        'admin',
+        `Menghapus koleksi: ${book.title}`,
+        `ISBN ${book.isbn}`
+      );
+      const sync = await emitFullSync('book:deleted', activity);
+      res.json({ deletedId: book.id, sync });
+    })
+  );
 
   // Member Reviews
-  app.post('/api/books/:id/reviews', requireAuth, (req: AuthenticatedRequest, res: Response) => {
-    const book = db.books.find((b) => b.id === req.params.id);
-    if (!book) {
-      res.status(404).json({ error: 'Buku tidak ditemukan.' });
-      return;
-    }
-    const ratingNum = Number(req.body.rating);
-    const rating = Number.isFinite(ratingNum) ? Math.min(5, Math.max(1, Math.round(ratingNum))) : 5;
-    const comment = sanitizeText(req.body.comment, 300);
+  app.post(
+    '/api/books/:id/reviews',
+    requireAuth,
+    asyncHandler(async (req: AuthenticatedRequest, res: Response) => {
+      const book = db.books.find((b) => b.id === req.params.id);
+      if (!book) {
+        res.status(404).json({ error: 'Buku tidak ditemukan.' });
+        return;
+      }
+      const ratingNum = Number(req.body.rating);
+      const rating = Number.isFinite(ratingNum) ? Math.min(5, Math.max(1, Math.round(ratingNum))) : 5;
+      const comment = sanitizeText(req.body.comment, 300);
 
-    if (!comment || comment.length < 4) {
-      res.status(400).json({ error: 'Ulasan minimal 4 karakter.' });
-      return;
-    }
+      if (!comment || comment.length < 4) {
+        res.status(400).json({ error: 'Ulasan minimal 4 karakter.' });
+        return;
+      }
 
-    const review: BookReview = {
-      id: `rev-${crypto.randomUUID().slice(0, 8)}`,
-      bookId: book.id,
-      memberId: req.session!.userId,
-      memberName: req.session!.name,
-      rating,
-      comment,
-      createdAt: new Date().toISOString(),
-    };
-    db.reviews.unshift(review);
+      const review: BookReview = {
+        id: `rev-${crypto.randomUUID().slice(0, 8)}`,
+        bookId: book.id,
+        memberId: req.session!.userId,
+        memberName: req.session!.name,
+        rating,
+        comment,
+        createdAt: new Date().toISOString(),
+      };
+      db.reviews.unshift(review);
 
-    const activity = recordActivity(
-      'review:created',
-      req.session!.name,
-      req.session!.role,
-      `Memberi ulasan (${rating}/5): ${book.title}`,
-      comment.slice(0, 80)
-    );
-    const sync = emitFullSync('review:created', activity);
-    res.status(201).json({ review, sync });
-  });
+      const activity = recordActivity(
+        'review:created',
+        req.session!.name,
+        req.session!.role,
+        `Memberi ulasan (${rating}/5): ${book.title}`,
+        comment.slice(0, 80)
+      );
+      const sync = await emitFullSync('review:created', activity);
+      res.status(201).json({ review, sync });
+    })
+  );
 
   // Member Bookmarks
-  app.post('/api/members/:id/bookmarks', requireAuth, (req: AuthenticatedRequest, res: Response) => {
-    const memberId = req.params.id;
-    if (req.session!.role !== 'admin' && req.session!.userId !== memberId) {
-      res.status(403).json({ error: 'Akses ditolak.' });
-      return;
-    }
-    const member = db.members.find((m) => m.id === memberId);
-    if (!member) {
-      res.status(404).json({ error: 'Anggota tidak ditemukan.' });
-      return;
-    }
-    const bookId = sanitizeText(req.body.bookId, 64);
-    if (!db.books.some((b) => b.id === bookId)) {
-      res.status(404).json({ error: 'Buku tidak ditemukan.' });
-      return;
-    }
+  app.post(
+    '/api/members/:id/bookmarks',
+    requireAuth,
+    asyncHandler(async (req: AuthenticatedRequest, res: Response) => {
+      const memberId = req.params.id;
+      if (req.session!.role !== 'admin' && req.session!.userId !== memberId) {
+        res.status(403).json({ error: 'Akses ditolak.' });
+        return;
+      }
+      const member = db.members.find((m) => m.id === memberId);
+      if (!member) {
+        res.status(404).json({ error: 'Anggota tidak ditemukan.' });
+        return;
+      }
+      const bookId = sanitizeText(req.body.bookId, 64);
+      if (!db.books.some((b) => b.id === bookId)) {
+        res.status(404).json({ error: 'Buku tidak ditemukan.' });
+        return;
+      }
 
-    const list = member.bookmarkIds ?? [];
-    const exists = list.includes(bookId);
-    member.bookmarkIds = exists ? list.filter((id) => id !== bookId) : [bookId, ...list];
+      const list = member.bookmarkIds ?? [];
+      const exists = list.includes(bookId);
+      member.bookmarkIds = exists ? list.filter((id) => id !== bookId) : [bookId, ...list];
 
-    const sync = emitFullSync('member:bookmark-updated');
-    res.json({ bookmarkIds: member.bookmarkIds, saved: !exists, sync });
-  });
+      const sync = await emitFullSync('member:bookmark-updated');
+      res.json({ bookmarkIds: member.bookmarkIds, saved: !exists, sync });
+    })
+  );
 
   // Member Registration & Status Management (Admin)
-  app.post('/api/members', requireAuth, requireAdmin, (req: AuthenticatedRequest, res: Response) => {
-    const name = sanitizeText(req.body.name, 80);
-    const email = sanitizeText(req.body.email, 100).toLowerCase();
-    const department = sanitizeText(req.body.department, 80) || 'Umum';
-    const customCode = sanitizeText(req.body.memberCode, 32)
-      .replace(/[^a-zA-Z0-9-]/g, '')
-      .toUpperCase();
-    const status = req.body.status === 'suspended' ? 'suspended' : 'active';
+  app.post(
+    '/api/members',
+    requireAuth,
+    requireAdmin,
+    asyncHandler(async (req: AuthenticatedRequest, res: Response) => {
+      const name = sanitizeText(req.body.name, 80);
+      const email = sanitizeText(req.body.email, 100).toLowerCase();
+      const department = sanitizeText(req.body.department, 80) || 'Umum';
+      const customCode = sanitizeText(req.body.memberCode, 32)
+        .replace(/[^a-zA-Z0-9-]/g, '')
+        .toUpperCase();
+      const status = req.body.status === 'suspended' ? 'suspended' : 'active';
 
-    if (!name || !email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
-      res.status(400).json({ error: 'Nama lengkap dan format email anggota yang valid wajib diisi.' });
-      return;
-    }
-
-    if (db.members.some((m) => m.email.toLowerCase() === email)) {
-      res.status(409).json({ error: 'Email anggota sudah terdaftar.' });
-      return;
-    }
-
-    let memberCode = customCode;
-    if (!memberCode) {
-      let maxNum = db.members.length;
-      for (const m of db.members) {
-        const match = m.memberCode.match(/(\d+)$/);
-        if (match) {
-          const parsed = Number(match[1]);
-          if (Number.isFinite(parsed) && parsed > maxNum) maxNum = parsed;
-        }
+      if (!name || !email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+        res.status(400).json({ error: 'Nama lengkap dan format email anggota yang valid wajib diisi.' });
+        return;
       }
-      memberCode = `AGT-2026-${String(maxNum + 1).padStart(3, '0')}`;
-    } else if (db.members.some((m) => m.memberCode.toUpperCase() === memberCode)) {
-      res.status(409).json({ error: `Kode anggota ${memberCode} sudah digunakan.` });
-      return;
-    }
 
-    const newMember: Member = {
-      id: `mem-${crypto.randomUUID().slice(0, 8)}`,
-      memberCode,
-      name,
-      email,
-      department,
-      status,
-      bookmarkIds: [],
-      joinedAt: new Date().toISOString(),
-    };
+      if (db.members.some((m) => m.email.toLowerCase() === email)) {
+        res.status(409).json({ error: 'Email anggota sudah terdaftar.' });
+        return;
+      }
 
-    db.members.unshift(newMember);
-    const activity = recordActivity(
-      'member:created',
-      req.session!.name,
-      'admin',
-      `Mendaftarkan anggota baru: ${newMember.name}`,
-      `${newMember.memberCode} · ${newMember.department}`
-    );
-    const sync = emitFullSync('member:created', activity);
-    res.status(201).json({ member: newMember, sync });
-  });
+      let memberCode = customCode;
+      if (!memberCode) {
+        let maxNum = db.members.length;
+        for (const m of db.members) {
+          const match = m.memberCode.match(/(\d+)$/);
+          if (match) {
+            const parsed = Number(match[1]);
+            if (Number.isFinite(parsed) && parsed > maxNum) maxNum = parsed;
+          }
+        }
+        memberCode = `AGT-2026-${String(maxNum + 1).padStart(3, '0')}`;
+      } else if (db.members.some((m) => m.memberCode.toUpperCase() === memberCode)) {
+        res.status(409).json({ error: `Kode anggota ${memberCode} sudah digunakan.` });
+        return;
+      }
 
-  app.put('/api/members/:id', requireAuth, requireAdmin, (req: AuthenticatedRequest, res: Response) => {
-    const member = db.members.find((m) => m.id === req.params.id);
-    if (!member) {
-      res.status(404).json({ error: 'Anggota tidak ditemukan.' });
-      return;
-    }
+      const newMember: Member = {
+        id: `mem-${crypto.randomUUID().slice(0, 8)}`,
+        memberCode,
+        name,
+        email,
+        department,
+        status,
+        bookmarkIds: [],
+        joinedAt: new Date().toISOString(),
+      };
 
-    const name = sanitizeText(req.body.name, 80) || member.name;
-    const email = (sanitizeText(req.body.email, 100) || member.email).toLowerCase();
-    const department = sanitizeText(req.body.department, 80) || member.department;
-    const status = req.body.status === 'suspended' ? 'suspended' : 'active';
+      db.members.unshift(newMember);
+      const activity = recordActivity(
+        'member:created',
+        req.session!.name,
+        'admin',
+        `Mendaftarkan anggota baru: ${newMember.name}`,
+        `${newMember.memberCode} · ${newMember.department}`
+      );
+      const sync = await emitFullSync('member:created', activity);
+      res.status(201).json({ member: newMember, sync });
+    })
+  );
 
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
-      res.status(400).json({ error: 'Format email anggota tidak valid.' });
-      return;
-    }
+  app.put(
+    '/api/members/:id',
+    requireAuth,
+    requireAdmin,
+    asyncHandler(async (req: AuthenticatedRequest, res: Response) => {
+      const member = db.members.find((m) => m.id === req.params.id);
+      if (!member) {
+        res.status(404).json({ error: 'Anggota tidak ditemukan.' });
+        return;
+      }
 
-    if (db.members.some((m) => m.id !== member.id && m.email.toLowerCase() === email)) {
-      res.status(409).json({ error: 'Email sudah digunakan oleh anggota lain.' });
-      return;
-    }
+      const name = sanitizeText(req.body.name, 80) || member.name;
+      const email = (sanitizeText(req.body.email, 100) || member.email).toLowerCase();
+      const department = sanitizeText(req.body.department, 80) || member.department;
+      const status = req.body.status === 'suspended' ? 'suspended' : 'active';
 
-    member.name = name;
-    member.email = email;
-    member.department = department;
-    member.status = status;
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+        res.status(400).json({ error: 'Format email anggota tidak valid.' });
+        return;
+      }
 
-    const activity = recordActivity(
-      'member:updated',
-      req.session!.name,
-      'admin',
-      `Memperbarui data anggota: ${member.name}`,
-      `${member.memberCode} · ${member.department}`
-    );
-    const sync = emitFullSync('member:updated', activity);
-    res.json({ member, sync });
-  });
+      if (db.members.some((m) => m.id !== member.id && m.email.toLowerCase() === email)) {
+        res.status(409).json({ error: 'Email sudah digunakan oleh anggota lain.' });
+        return;
+      }
 
-  app.delete('/api/members/:id', requireAuth, requireAdmin, (req: AuthenticatedRequest, res: Response) => {
-    const idx = db.members.findIndex((m) => m.id === req.params.id);
-    if (idx === -1) {
-      res.status(404).json({ error: 'Anggota tidak ditemukan.' });
-      return;
-    }
+      member.name = name;
+      member.email = email;
+      member.department = department;
+      member.status = status;
 
-    const member = db.members[idx];
-    const hasOpenLoan = db.loans.some(
-      (l) =>
-        l.memberId === member.id &&
-        (l.status === 'pending_approval' || l.status === 'active' || l.status === 'overdue')
-    );
-    if (hasOpenLoan) {
-      res.status(400).json({
-        error: 'Anggota tidak dapat dihapus karena masih memiliki peminjaman aktif, tertunggak, atau menunggu ACC.',
-      });
-      return;
-    }
+      const activity = recordActivity(
+        'member:updated',
+        req.session!.name,
+        'admin',
+        `Memperbarui data anggota: ${member.name}`,
+        `${member.memberCode} · ${member.department}`
+      );
+      const sync = await emitFullSync('member:updated', activity);
+      res.json({ member, sync });
+    })
+  );
 
-    db.members.splice(idx, 1);
-    if (db.memberCredentials) {
-      delete db.memberCredentials[member.id];
-    }
-    const activity = recordActivity(
-      'member:deleted',
-      req.session!.name,
-      'admin',
-      `Menghapus anggota: ${member.name}`,
-      `${member.memberCode} · ${member.department}`
-    );
-    const sync = emitFullSync('member:deleted', activity);
-    res.json({ deletedId: member.id, sync });
-  });
+  app.delete(
+    '/api/members/:id',
+    requireAuth,
+    requireAdmin,
+    asyncHandler(async (req: AuthenticatedRequest, res: Response) => {
+      const idx = db.members.findIndex((m) => m.id === req.params.id);
+      if (idx === -1) {
+        res.status(404).json({ error: 'Anggota tidak ditemukan.' });
+        return;
+      }
 
-  app.patch('/api/members/:id/status', requireAuth, requireAdmin, (req: AuthenticatedRequest, res: Response) => {
-    const member = db.members.find((m) => m.id === req.params.id);
-    if (!member) {
-      res.status(404).json({ error: 'Anggota tidak ditemukan.' });
-      return;
-    }
-    const nextStatus = req.body.status === 'suspended' ? 'suspended' : 'active';
-    member.status = nextStatus;
+      const member = db.members[idx];
+      const hasOpenLoan = db.loans.some(
+        (l) =>
+          l.memberId === member.id &&
+          (l.status === 'pending_approval' || l.status === 'active' || l.status === 'overdue')
+      );
+      if (hasOpenLoan) {
+        res.status(400).json({
+          error: 'Anggota tidak dapat dihapus karena masih memiliki peminjaman aktif, tertunggak, atau menunggu ACC.',
+        });
+        return;
+      }
 
-    const activity = recordActivity(
-      'member:status',
-      req.session!.name,
-      'admin',
-      `Mengubah status ${member.name}: ${nextStatus === 'active' ? 'Aktif' : 'Ditangguhkan'}`,
-      member.memberCode
-    );
-    const sync = emitFullSync('member:status', activity);
-    res.json({ member, sync });
-  });
+      db.members.splice(idx, 1);
+      if (db.memberCredentials) {
+        delete db.memberCredentials[member.id];
+      }
+      const activity = recordActivity(
+        'member:deleted',
+        req.session!.name,
+        'admin',
+        `Menghapus anggota: ${member.name}`,
+        `${member.memberCode} · ${member.department}`
+      );
+      const sync = await emitFullSync('member:deleted', activity);
+      res.json({ deletedId: member.id, sync });
+    })
+  );
+
+  app.patch(
+    '/api/members/:id/status',
+    requireAuth,
+    requireAdmin,
+    asyncHandler(async (req: AuthenticatedRequest, res: Response) => {
+      const member = db.members.find((m) => m.id === req.params.id);
+      if (!member) {
+        res.status(404).json({ error: 'Anggota tidak ditemukan.' });
+        return;
+      }
+      const nextStatus = req.body.status === 'suspended' ? 'suspended' : 'active';
+      member.status = nextStatus;
+
+      const activity = recordActivity(
+        'member:status',
+        req.session!.name,
+        'admin',
+        `Mengubah status ${member.name}: ${nextStatus === 'active' ? 'Aktif' : 'Ditangguhkan'}`,
+        member.memberCode
+      );
+      const sync = await emitFullSync('member:status', activity);
+      res.json({ member, sync });
+    })
+  );
 
   // Reservations (Waitlist Queue)
-  app.post('/api/reservations', requireAuth, (req: AuthenticatedRequest, res: Response) => {
-    const { bookId, memberId } = req.body as { bookId?: string; memberId?: string };
-    const targetMemberId = req.session!.role === 'admin' && memberId ? memberId : req.session!.userId;
-    const member = db.members.find((m) => m.id === targetMemberId);
-    if (!member) {
-      res.status(404).json({ error: 'Data anggota tidak ditemukan.' });
-      return;
-    }
-    if (member.status !== 'active') {
-      res.status(403).json({ error: 'Keanggotaan sedang ditangguhkan.' });
-      return;
-    }
+  app.post(
+    '/api/reservations',
+    requireAuth,
+    asyncHandler(async (req: AuthenticatedRequest, res: Response) => {
+      const { bookId, memberId } = req.body as { bookId?: string; memberId?: string };
+      const targetMemberId = req.session!.role === 'admin' && memberId ? memberId : req.session!.userId;
+      const member = db.members.find((m) => m.id === targetMemberId);
+      if (!member) {
+        res.status(404).json({ error: 'Data anggota tidak ditemukan.' });
+        return;
+      }
+      if (member.status !== 'active') {
+        res.status(403).json({ error: 'Keanggotaan sedang ditangguhkan.' });
+        return;
+      }
 
-    const book = db.books.find((b) => b.id === bookId);
-    if (!book) {
-      res.status(404).json({ error: 'Buku tidak ditemukan.' });
-      return;
-    }
+      const book = db.books.find((b) => b.id === bookId);
+      if (!book) {
+        res.status(404).json({ error: 'Buku tidak ditemukan.' });
+        return;
+      }
 
-    reconcileLoansAndBooks(db);
-    if (book.availableCopies > 0) {
-      res.status(400).json({ error: 'Buku masih tersedia, Anda dapat meminjam langsung.' });
-      return;
-    }
-
-    const duplicate = db.reservations.some(
-      (r) =>
-        r.bookId === book.id &&
-        r.memberId === member.id &&
-        (r.status === 'waiting' || r.status === 'ready')
-    );
-    if (duplicate) {
-      res.status(400).json({ error: 'Anda sudah berada dalam antrean reservasi buku ini.' });
-      return;
-    }
-
-    const resNum = String(db.reservations.length + 1).padStart(3, '0');
-    const reservation: Reservation = {
-      id: `res-${crypto.randomUUID().slice(0, 8)}`,
-      reservationCode: `RSV-2611-${resNum}`,
-      bookId: book.id,
-      bookTitle: book.title,
-      memberId: member.id,
-      memberName: member.name,
-      memberCode: member.memberCode,
-      status: 'waiting',
-      createdAt: new Date().toISOString(),
-      readyAt: null,
-    };
-
-    db.reservations.push(reservation);
-    const activity = recordActivity(
-      'reservation:created',
-      member.name,
-      req.session!.role,
-      `Masuk antrean reservasi: ${book.title}`,
-      `Kode ${reservation.reservationCode}`
-    );
-    const sync = emitFullSync('reservation:created', activity);
-    res.status(201).json({ reservation, sync });
-  });
-
-  app.delete('/api/reservations/:id', requireAuth, (req: AuthenticatedRequest, res: Response) => {
-    const reservation = db.reservations.find((r) => r.id === req.params.id);
-    if (!reservation) {
-      res.status(404).json({ error: 'Reservasi tidak ditemukan.' });
-      return;
-    }
-    if (req.session!.role !== 'admin' && reservation.memberId !== req.session!.userId) {
-      res.status(403).json({ error: 'Tidak memiliki izin membatalkan reservasi ini.' });
-      return;
-    }
-    if (reservation.status === 'fulfilled' || reservation.status === 'cancelled') {
-      res.status(400).json({ error: 'Reservasi sudah selesai atau dibatalkan.' });
-      return;
-    }
-
-    reservation.status = 'cancelled';
-    const activity = recordActivity(
-      'reservation:cancelled',
-      req.session!.name,
-      req.session!.role,
-      `Membatalkan reservasi: ${reservation.bookTitle}`,
-      reservation.reservationCode
-    );
-    const sync = emitFullSync('reservation:cancelled', activity);
-    res.json({ reservation, sync });
-  });
-
-  // Loans (Borrow / Return / Extend / Settle Fine)
-  app.post('/api/loans', requireAuth, (req: AuthenticatedRequest, res: Response) => {
-    const { bookId, memberId, durationDays } = req.body as {
-      bookId?: string;
-      memberId?: string;
-      durationDays?: number;
-    };
-
-    const targetMemberId = req.session!.role === 'admin' && memberId ? memberId : req.session!.userId;
-    const member = db.members.find((m) => m.id === targetMemberId);
-    if (!member) {
-      res.status(404).json({ error: 'Data anggota tidak ditemukan.' });
-      return;
-    }
-    if (member.status !== 'active') {
-      res.status(403).json({ error: 'Status keanggotaan ditangguhkan.' });
-      return;
-    }
-
-    const book = db.books.find((b) => b.id === bookId);
-    if (!book) {
-      res.status(404).json({ error: 'Buku tidak ditemukan dalam katalog.' });
-      return;
-    }
-
-    reconcileLoansAndBooks(db);
-    if (book.availableCopies <= 0) {
-      res.status(400).json({ error: 'Stok buku ini sedang habis dipinjam. Gunakan antrean reservasi.' });
-      return;
-    }
-
-    const memberOpenLoans = db.loans.filter(
-      (l) =>
-        l.memberId === member.id &&
-        (l.status === 'pending_approval' || l.status === 'active' || l.status === 'overdue')
-    );
-    if (memberOpenLoans.length >= MAX_ACTIVE_LOANS_PER_MEMBER) {
-      res.status(400).json({
-        error: `Batas maksimal ${MAX_ACTIVE_LOANS_PER_MEMBER} buku aktif atau pengajuan per anggota telah tercapai.`,
+      reconcileLoansAndBooks(db, {
+        syncLocalPdfFs: storage.mode === 'local-fs',
       });
-      return;
-    }
+      if (book.availableCopies > 0) {
+        res.status(400).json({ error: 'Buku masih tersedia, Anda dapat meminjam langsung.' });
+        return;
+      }
 
-    if (memberOpenLoans.some((l) => l.bookId === book.id)) {
-      res.status(400).json({ error: 'Anda sudah meminjam atau sedang mengajukan judul buku yang sama.' });
-      return;
-    }
-
-    const validDays: 7 | 14 = durationDays === 14 ? 14 : 7;
-    const now = new Date();
-    const due = new Date(now);
-    due.setDate(now.getDate() + validDays);
-    const isAdminDirect = req.session!.role === 'admin';
-
-    const loanNum = String(db.loans.length + 1).padStart(3, '0');
-    const newLoan: Loan = {
-      id: `ln-${crypto.randomUUID().slice(0, 8)}`,
-      loanCode: `PJM-2611-${loanNum}`,
-      bookId: book.id,
-      bookTitle: book.title,
-      bookAuthor: book.author,
-      bookIsbn: book.isbn,
-      memberId: member.id,
-      memberName: member.name,
-      memberCode: member.memberCode,
-      borrowedAt: now.toISOString(),
-      dueAt: due.toISOString(),
-      returnedAt: null,
-      requestedDurationDays: validDays,
-      approvedAt: isAdminDirect ? now.toISOString() : null,
-      approvedBy: isAdminDirect ? req.session!.name : null,
-      rejectedAt: null,
-      rejectedBy: null,
-      rejectionReason: null,
-      extendedCount: 0,
-      fineAmount: 0,
-      finePaid: false,
-      status: isAdminDirect ? 'active' : 'pending_approval',
-    };
-
-    if (isAdminDirect) {
-      // Fulfill any ready/waiting reservation for this member & book
-      const matchingReservation = db.reservations.find(
+      const duplicate = db.reservations.some(
         (r) =>
           r.bookId === book.id &&
           r.memberId === member.id &&
+          (r.status === 'waiting' || r.status === 'ready')
+      );
+      if (duplicate) {
+        res.status(400).json({ error: 'Anda sudah berada dalam antrean reservasi buku ini.' });
+        return;
+      }
+
+      const resNum = String(db.reservations.length + 1).padStart(3, '0');
+      const reservation: Reservation = {
+        id: `res-${crypto.randomUUID().slice(0, 8)}`,
+        reservationCode: `RSV-2611-${resNum}`,
+        bookId: book.id,
+        bookTitle: book.title,
+        memberId: member.id,
+        memberName: member.name,
+        memberCode: member.memberCode,
+        status: 'waiting',
+        createdAt: new Date().toISOString(),
+        readyAt: null,
+      };
+
+      db.reservations.push(reservation);
+      const activity = recordActivity(
+        'reservation:created',
+        member.name,
+        req.session!.role,
+        `Masuk antrean reservasi: ${book.title}`,
+        `Kode ${reservation.reservationCode}`
+      );
+      const sync = await emitFullSync('reservation:created', activity);
+      res.status(201).json({ reservation, sync });
+    })
+  );
+
+  app.delete(
+    '/api/reservations/:id',
+    requireAuth,
+    asyncHandler(async (req: AuthenticatedRequest, res: Response) => {
+      const reservation = db.reservations.find((r) => r.id === req.params.id);
+      if (!reservation) {
+        res.status(404).json({ error: 'Reservasi tidak ditemukan.' });
+        return;
+      }
+      if (req.session!.role !== 'admin' && reservation.memberId !== req.session!.userId) {
+        res.status(403).json({ error: 'Tidak memiliki izin membatalkan reservasi ini.' });
+        return;
+      }
+      if (reservation.status === 'fulfilled' || reservation.status === 'cancelled') {
+        res.status(400).json({ error: 'Reservasi sudah selesai atau dibatalkan.' });
+        return;
+      }
+
+      reservation.status = 'cancelled';
+      const activity = recordActivity(
+        'reservation:cancelled',
+        req.session!.name,
+        req.session!.role,
+        `Membatalkan reservasi: ${reservation.bookTitle}`,
+        reservation.reservationCode
+      );
+      const sync = await emitFullSync('reservation:cancelled', activity);
+      res.json({ reservation, sync });
+    })
+  );
+
+  // Loans (Borrow / Return / Extend / Settle Fine)
+  app.post(
+    '/api/loans',
+    requireAuth,
+    asyncHandler(async (req: AuthenticatedRequest, res: Response) => {
+      const { bookId, memberId, durationDays } = req.body as {
+        bookId?: string;
+        memberId?: string;
+        durationDays?: number;
+      };
+
+      const targetMemberId = req.session!.role === 'admin' && memberId ? memberId : req.session!.userId;
+      const member = db.members.find((m) => m.id === targetMemberId);
+      if (!member) {
+        res.status(404).json({ error: 'Data anggota tidak ditemukan.' });
+        return;
+      }
+      if (member.status !== 'active') {
+        res.status(403).json({ error: 'Status keanggotaan ditangguhkan.' });
+        return;
+      }
+
+      const book = db.books.find((b) => b.id === bookId);
+      if (!book) {
+        res.status(404).json({ error: 'Buku tidak ditemukan dalam katalog.' });
+        return;
+      }
+
+      reconcileLoansAndBooks(db, {
+        syncLocalPdfFs: storage.mode === 'local-fs',
+      });
+      if (book.availableCopies <= 0) {
+        res.status(400).json({ error: 'Stok buku ini sedang habis dipinjam. Gunakan antrean reservasi.' });
+        return;
+      }
+
+      const memberOpenLoans = db.loans.filter(
+        (l) =>
+          l.memberId === member.id &&
+          (l.status === 'pending_approval' || l.status === 'active' || l.status === 'overdue')
+      );
+      if (memberOpenLoans.length >= MAX_ACTIVE_LOANS_PER_MEMBER) {
+        res.status(400).json({
+          error: `Batas maksimal ${MAX_ACTIVE_LOANS_PER_MEMBER} buku aktif atau pengajuan per anggota telah tercapai.`,
+        });
+        return;
+      }
+
+      if (memberOpenLoans.some((l) => l.bookId === book.id)) {
+        res.status(400).json({ error: 'Anda sudah meminjam atau sedang mengajukan judul buku yang sama.' });
+        return;
+      }
+
+      const validDays: 7 | 14 = durationDays === 14 ? 14 : 7;
+      const now = new Date();
+      const due = new Date(now);
+      due.setDate(now.getDate() + validDays);
+      const isAdminDirect = req.session!.role === 'admin';
+
+      const loanNum = String(db.loans.length + 1).padStart(3, '0');
+      const newLoan: Loan = {
+        id: `ln-${crypto.randomUUID().slice(0, 8)}`,
+        loanCode: `PJM-2611-${loanNum}`,
+        bookId: book.id,
+        bookTitle: book.title,
+        bookAuthor: book.author,
+        bookIsbn: book.isbn,
+        memberId: member.id,
+        memberName: member.name,
+        memberCode: member.memberCode,
+        borrowedAt: now.toISOString(),
+        dueAt: due.toISOString(),
+        returnedAt: null,
+        requestedDurationDays: validDays,
+        approvedAt: isAdminDirect ? now.toISOString() : null,
+        approvedBy: isAdminDirect ? req.session!.name : null,
+        rejectedAt: null,
+        rejectedBy: null,
+        rejectionReason: null,
+        extendedCount: 0,
+        fineAmount: 0,
+        finePaid: false,
+        status: isAdminDirect ? 'active' : 'pending_approval',
+      };
+
+      if (isAdminDirect) {
+        const matchingReservation = db.reservations.find(
+          (r) =>
+            r.bookId === book.id &&
+            r.memberId === member.id &&
+            (r.status === 'ready' || r.status === 'waiting')
+        );
+        if (matchingReservation) {
+          matchingReservation.status = 'fulfilled';
+        }
+        book.borrowCount += 1;
+      }
+
+      db.loans.unshift(newLoan);
+      reconcileLoansAndBooks(db, {
+        syncLocalPdfFs: storage.mode === 'local-fs',
+      });
+
+      const activity = recordActivity(
+        'loan:created',
+        isAdminDirect ? `${req.session!.name} (untuk ${member.name})` : member.name,
+        req.session!.role,
+        isAdminDirect
+          ? `Peminjaman baru (ACC langsung): ${book.title}`
+          : `Pengajuan pinjam (menunggu ACC petugas): ${book.title}`,
+        `Kode ${newLoan.loanCode} · Durasi ${validDays} hari`
+      );
+      const sync = await emitFullSync('loan:created', activity);
+      res.status(201).json({ loan: newLoan, sync });
+    })
+  );
+
+  app.post(
+    '/api/loans/:id/approve',
+    requireAuth,
+    requireAdmin,
+    asyncHandler(async (req: AuthenticatedRequest, res: Response) => {
+      const loan = db.loans.find((l) => l.id === req.params.id);
+      if (!loan) {
+        res.status(404).json({ error: 'Transaksi peminjaman tidak ditemukan.' });
+        return;
+      }
+      if (loan.status !== 'pending_approval') {
+        res.status(400).json({ error: 'Hanya pengajuan berstatus menunggu ACC yang dapat disetujui.' });
+        return;
+      }
+
+      const book = db.books.find((b) => b.id === loan.bookId);
+      if (!book) {
+        res.status(404).json({ error: 'Koleksi buku tidak ditemukan.' });
+        return;
+      }
+
+      reconcileLoansAndBooks(db, {
+        syncLocalPdfFs: storage.mode === 'local-fs',
+      });
+      if (book.availableCopies <= 0) {
+        res.status(400).json({
+          error: 'Stok salinan buku sedang habis. Pengajuan tidak dapat di-ACC saat ini.',
+        });
+        return;
+      }
+
+      const validDays = loan.requestedDurationDays === 14 ? 14 : 7;
+      const now = new Date();
+      const due = new Date(now);
+      due.setDate(now.getDate() + validDays);
+
+      loan.status = 'active';
+      loan.borrowedAt = now.toISOString();
+      loan.dueAt = due.toISOString();
+      loan.approvedAt = now.toISOString();
+      loan.approvedBy = req.session!.name;
+      loan.rejectedAt = null;
+      loan.rejectedBy = null;
+      loan.rejectionReason = null;
+
+      const matchingReservation = db.reservations.find(
+        (r) =>
+          r.bookId === book.id &&
+          r.memberId === loan.memberId &&
           (r.status === 'ready' || r.status === 'waiting')
       );
       if (matchingReservation) {
         matchingReservation.status = 'fulfilled';
       }
+
       book.borrowCount += 1;
-    }
-
-    db.loans.unshift(newLoan);
-    reconcileLoansAndBooks(db);
-
-    const activity = recordActivity(
-      'loan:created',
-      isAdminDirect ? `${req.session!.name} (untuk ${member.name})` : member.name,
-      req.session!.role,
-      isAdminDirect
-        ? `Peminjaman baru (ACC langsung): ${book.title}`
-        : `Pengajuan pinjam (menunggu ACC petugas): ${book.title}`,
-      `Kode ${newLoan.loanCode} · Durasi ${validDays} hari`
-    );
-    const sync = emitFullSync('loan:created', activity);
-    res.status(201).json({ loan: newLoan, sync });
-  });
-
-  app.post('/api/loans/:id/approve', requireAuth, requireAdmin, (req: AuthenticatedRequest, res: Response) => {
-    const loan = db.loans.find((l) => l.id === req.params.id);
-    if (!loan) {
-      res.status(404).json({ error: 'Transaksi peminjaman tidak ditemukan.' });
-      return;
-    }
-    if (loan.status !== 'pending_approval') {
-      res.status(400).json({ error: 'Hanya pengajuan berstatus menunggu ACC yang dapat disetujui.' });
-      return;
-    }
-
-    const book = db.books.find((b) => b.id === loan.bookId);
-    if (!book) {
-      res.status(404).json({ error: 'Koleksi buku tidak ditemukan.' });
-      return;
-    }
-
-    reconcileLoansAndBooks(db);
-    if (book.availableCopies <= 0) {
-      res.status(400).json({
-        error: 'Stok salinan buku sedang habis. Pengajuan tidak dapat di-ACC saat ini.',
+      reconcileLoansAndBooks(db, {
+        syncLocalPdfFs: storage.mode === 'local-fs',
       });
-      return;
-    }
 
-    const validDays = loan.requestedDurationDays === 14 ? 14 : 7;
-    const now = new Date();
-    const due = new Date(now);
-    due.setDate(now.getDate() + validDays);
-
-    loan.status = 'active';
-    loan.borrowedAt = now.toISOString();
-    loan.dueAt = due.toISOString();
-    loan.approvedAt = now.toISOString();
-    loan.approvedBy = req.session!.name;
-    loan.rejectedAt = null;
-    loan.rejectedBy = null;
-    loan.rejectionReason = null;
-
-    const matchingReservation = db.reservations.find(
-      (r) =>
-        r.bookId === book.id &&
-        r.memberId === loan.memberId &&
-        (r.status === 'ready' || r.status === 'waiting')
-    );
-    if (matchingReservation) {
-      matchingReservation.status = 'fulfilled';
-    }
-
-    book.borrowCount += 1;
-    reconcileLoansAndBooks(db);
-
-    const activity = recordActivity(
-      'loan:approved',
-      req.session!.name,
-      'admin',
-      `ACC peminjaman (${loan.memberName}): ${loan.bookTitle}`,
-      `Kode ${loan.loanCode} · Akses virtual dibuka (${validDays} hari)`
-    );
-    const sync = emitFullSync('loan:approved', activity);
-    res.json({ loan, sync });
-  });
-
-  app.post('/api/loans/:id/reject', requireAuth, requireAdmin, (req: AuthenticatedRequest, res: Response) => {
-    const loan = db.loans.find((l) => l.id === req.params.id);
-    if (!loan) {
-      res.status(404).json({ error: 'Transaksi peminjaman tidak ditemukan.' });
-      return;
-    }
-    if (loan.status !== 'pending_approval') {
-      res.status(400).json({ error: 'Hanya pengajuan berstatus menunggu ACC yang dapat ditolak.' });
-      return;
-    }
-
-    const reason =
-      sanitizeText(req.body?.reason, 200) ||
-      'Pengajuan peminjaman ditolak oleh petugas pustaka.';
-    loan.status = 'rejected';
-    loan.rejectedAt = new Date().toISOString();
-    loan.rejectedBy = req.session!.name;
-    loan.rejectionReason = reason;
-    reconcileLoansAndBooks(db);
-
-    const activity = recordActivity(
-      'loan:rejected',
-      req.session!.name,
-      'admin',
-      `Menolak pengajuan pinjam (${loan.memberName}): ${loan.bookTitle}`,
-      `${loan.loanCode} · ${reason}`
-    );
-    const sync = emitFullSync('loan:rejected', activity);
-    res.json({ loan, sync });
-  });
-
-  app.post('/api/loans/:id/return', requireAuth, (req: AuthenticatedRequest, res: Response) => {
-    const loan = db.loans.find((l) => l.id === req.params.id);
-    if (!loan) {
-      res.status(404).json({ error: 'Transaksi peminjaman tidak ditemukan.' });
-      return;
-    }
-
-    if (req.session!.role !== 'admin' && loan.memberId !== req.session!.userId) {
-      res.status(403).json({ error: 'Anda tidak memiliki izin untuk memproses pinjaman ini.' });
-      return;
-    }
-
-    if (loan.status === 'pending_approval' || loan.status === 'rejected') {
-      res.status(400).json({ error: 'Peminjaman belum disetujui petugas sehingga belum dapat dikembalikan.' });
-      return;
-    }
-
-    if (loan.status === 'returned') {
-      res.status(400).json({ error: 'Buku ini sudah dikembalikan sebelumnya.' });
-      return;
-    }
-
-    const now = new Date();
-    const lateDays = calculateDaysLate(loan.dueAt, now);
-    loan.returnedAt = now.toISOString();
-    loan.fineAmount = lateDays * FINE_PER_DAY;
-    loan.status = 'returned';
-    reconcileLoansAndBooks(db);
-
-    const fineText =
-      loan.fineAmount > 0 ? `Denda Rp ${loan.fineAmount.toLocaleString('id-ID')}` : 'Tepat waktu';
-    const activity = recordActivity(
-      'loan:returned',
-      req.session!.name,
-      req.session!.role,
-      `Pengembalian buku: ${loan.bookTitle}`,
-      `Kode ${loan.loanCode} · ${fineText}`
-    );
-
-    // Promote first waiting reservation in queue automatically
-    const nextWaiting = db.reservations.find(
-      (r) => r.bookId === loan.bookId && r.status === 'waiting'
-    );
-    if (nextWaiting) {
-      nextWaiting.status = 'ready';
-      nextWaiting.readyAt = now.toISOString();
-      recordActivity(
-        'reservation:ready',
-        'Sistem Antrean',
-        'system',
-        `Buku tersedia untuk antrean: ${nextWaiting.bookTitle}`,
-        `${nextWaiting.memberName} (${nextWaiting.reservationCode}) dapat meminjam sekarang`
+      const activity = recordActivity(
+        'loan:approved',
+        req.session!.name,
+        'admin',
+        `ACC peminjaman (${loan.memberName}): ${loan.bookTitle}`,
+        `Kode ${loan.loanCode} · Akses virtual dibuka (${validDays} hari)`
       );
-    }
+      const sync = await emitFullSync('loan:approved', activity);
+      res.json({ loan, sync });
+    })
+  );
 
-    const sync = emitFullSync('loan:returned', activity);
-    res.json({ loan, sync });
-  });
+  app.post(
+    '/api/loans/:id/reject',
+    requireAuth,
+    requireAdmin,
+    asyncHandler(async (req: AuthenticatedRequest, res: Response) => {
+      const loan = db.loans.find((l) => l.id === req.params.id);
+      if (!loan) {
+        res.status(404).json({ error: 'Transaksi peminjaman tidak ditemukan.' });
+        return;
+      }
+      if (loan.status !== 'pending_approval') {
+        res.status(400).json({ error: 'Hanya pengajuan berstatus menunggu ACC yang dapat ditolak.' });
+        return;
+      }
 
-  app.post('/api/loans/:id/extend', requireAuth, (req: AuthenticatedRequest, res: Response) => {
-    const loan = db.loans.find((l) => l.id === req.params.id);
-    if (!loan) {
-      res.status(404).json({ error: 'Transaksi peminjaman tidak ditemukan.' });
-      return;
-    }
-
-    if (req.session!.role !== 'admin' && loan.memberId !== req.session!.userId) {
-      res.status(403).json({ error: 'Anda tidak memiliki izin untuk memperpanjang pinjaman ini.' });
-      return;
-    }
-
-    reconcileLoansAndBooks(db);
-    if (loan.status === 'pending_approval' || loan.status === 'rejected') {
-      res.status(400).json({ error: 'Peminjaman belum disetujui (ACC) oleh petugas.' });
-      return;
-    }
-    if (loan.status === 'returned') {
-      res.status(400).json({ error: 'Buku sudah dikembalikan.' });
-      return;
-    }
-    if (loan.status === 'overdue') {
-      res.status(400).json({ error: 'Pinjaman yang terlambat tidak dapat diperpanjang otomatis.' });
-      return;
-    }
-    if (loan.extendedCount >= 1) {
-      res.status(400).json({ error: 'Batas perpanjangan maksimal 1 kali telah digunakan.' });
-      return;
-    }
-
-    const due = new Date(loan.dueAt);
-    due.setDate(due.getDate() + 7);
-    loan.dueAt = due.toISOString();
-    loan.extendedCount += 1;
-
-    const activity = recordActivity(
-      'loan:extended',
-      req.session!.name,
-      req.session!.role,
-      `Perpanjangan masa pinjam (+7 hari): ${loan.bookTitle}`,
-      `Kode ${loan.loanCode}`
-    );
-    const sync = emitFullSync('loan:extended', activity);
-    res.json({ loan, sync });
-  });
-
-  app.post('/api/loans/:id/submit-fine-proof', requireAuth, (req: AuthenticatedRequest, res: Response) => {
-    const loan = db.loans.find((l) => l.id === req.params.id);
-    if (!loan) {
-      res.status(404).json({ error: 'Transaksi peminjaman tidak ditemukan.' });
-      return;
-    }
-    if (req.session!.role !== 'admin' && loan.memberId !== req.session!.userId) {
-      res.status(403).json({ error: 'Anda tidak memiliki izin untuk membayar denda pinjaman ini.' });
-      return;
-    }
-
-    reconcileLoansAndBooks(db);
-    if (loan.fineAmount <= 0 || loan.finePaid) {
-      res.status(400).json({ error: 'Tidak ada tagihan denda yang perlu dibayar pada transaksi ini.' });
-      return;
-    }
-
-    const rawMethod = req.body?.method;
-    if (rawMethod !== 'bank_transfer' && rawMethod !== 'qris') {
-      res.status(400).json({ error: 'Metode pembayaran harus Transfer Rekening atau QRIS.' });
-      return;
-    }
-    const method: FinePaymentMethod = rawMethod;
-    const channelLabel = sanitizeText(req.body?.channelLabel, 80);
-    const referenceCode = sanitizeText(req.body?.referenceCode, 64);
-    const payerName = sanitizeText(req.body?.payerName, 80) || req.session!.name;
-    const notes = sanitizeText(req.body?.notes, 200);
-    const proofFileName = sanitizeText(req.body?.proofFileName, 80) || 'bukti-pembayaran.jpg';
-    const rawProofImage = typeof req.body?.proofImageDataUrl === 'string' ? req.body.proofImageDataUrl.trim() : '';
-
-    if (!channelLabel || referenceCode.length < 3) {
-      res.status(400).json({
-        error: 'Tujuan pembayaran dan nomor referensi transaksi (minimal 3 karakter) wajib diisi.',
+      const reason =
+        sanitizeText(req.body?.reason, 200) ||
+        'Pengajuan peminjaman ditolak oleh petugas pustaka.';
+      loan.status = 'rejected';
+      loan.rejectedAt = new Date().toISOString();
+      loan.rejectedBy = req.session!.name;
+      loan.rejectionReason = reason;
+      reconcileLoansAndBooks(db, {
+        syncLocalPdfFs: storage.mode === 'local-fs',
       });
-      return;
-    }
 
-    const validImagePattern = /^data:image\/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$/;
-    if (!validImagePattern.test(rawProofImage) || rawProofImage.length > 650_000) {
-      res.status(400).json({
-        error: 'Bukti pembayaran harus berupa gambar PNG, JPG, atau WEBP dengan ukuran maksimal ~450KB.',
+      const activity = recordActivity(
+        'loan:rejected',
+        req.session!.name,
+        'admin',
+        `Menolak pengajuan pinjam (${loan.memberName}): ${loan.bookTitle}`,
+        `${loan.loanCode} · ${reason}`
+      );
+      const sync = await emitFullSync('loan:rejected', activity);
+      res.json({ loan, sync });
+    })
+  );
+
+  app.post(
+    '/api/loans/:id/return',
+    requireAuth,
+    asyncHandler(async (req: AuthenticatedRequest, res: Response) => {
+      const loan = db.loans.find((l) => l.id === req.params.id);
+      if (!loan) {
+        res.status(404).json({ error: 'Transaksi peminjaman tidak ditemukan.' });
+        return;
+      }
+
+      if (req.session!.role !== 'admin' && loan.memberId !== req.session!.userId) {
+        res.status(403).json({ error: 'Anda tidak memiliki izin untuk memproses pinjaman ini.' });
+        return;
+      }
+
+      if (loan.status === 'pending_approval' || loan.status === 'rejected') {
+        res.status(400).json({ error: 'Peminjaman belum disetujui petugas sehingga belum dapat dikembalikan.' });
+        return;
+      }
+
+      if (loan.status === 'returned') {
+        res.status(400).json({ error: 'Buku ini sudah dikembalikan sebelumnya.' });
+        return;
+      }
+
+      const now = new Date();
+      const lateDays = calculateDaysLate(loan.dueAt, now);
+      loan.returnedAt = now.toISOString();
+      loan.fineAmount = lateDays * FINE_PER_DAY;
+      loan.status = 'returned';
+      reconcileLoansAndBooks(db, {
+        syncLocalPdfFs: storage.mode === 'local-fs',
       });
-      return;
-    }
 
-    const proof: FinePaymentProof = {
-      method,
-      channelLabel,
-      referenceCode,
-      proofImageDataUrl: rawProofImage,
-      proofFileName,
-      payerName,
-      notes: notes || undefined,
-      submittedAt: new Date().toISOString(),
-      verifiedAt: null,
-      verifiedBy: null,
-      rejectionReason: null,
-    };
+      const fineText =
+        loan.fineAmount > 0 ? `Denda Rp ${loan.fineAmount.toLocaleString('id-ID')}` : 'Tepat waktu';
+      const activity = recordActivity(
+        'loan:returned',
+        req.session!.name,
+        req.session!.role,
+        `Pengembalian buku: ${loan.bookTitle}`,
+        `Kode ${loan.loanCode} · ${fineText}`
+      );
 
-    loan.finePaymentStatus = 'pending_verification';
-    loan.finePaymentProof = proof;
+      const nextWaiting = db.reservations.find(
+        (r) => r.bookId === loan.bookId && r.status === 'waiting'
+      );
+      if (nextWaiting) {
+        nextWaiting.status = 'ready';
+        nextWaiting.readyAt = now.toISOString();
+        recordActivity(
+          'reservation:ready',
+          'Sistem Antrean',
+          'system',
+          `Buku tersedia untuk antrean: ${nextWaiting.bookTitle}`,
+          `${nextWaiting.memberName} (${nextWaiting.reservationCode}) dapat meminjam sekarang`
+        );
+      }
 
-    const methodText = method === 'qris' ? 'QRIS' : 'Transfer Rekening';
-    const activity = recordActivity(
-      'fine:submitted',
-      req.session!.name,
-      req.session!.role,
-      `Mengunggah bukti bayar denda (${methodText}): Rp ${loan.fineAmount.toLocaleString('id-ID')}`,
-      `Kode ${loan.loanCode} · Ref ${referenceCode}`
-    );
-    const sync = emitFullSync('fine:submitted', activity);
-    res.json({ loan, sync });
-  });
+      const sync = await emitFullSync('loan:returned', activity);
+      res.json({ loan, sync });
+    })
+  );
 
-  app.post('/api/loans/:id/pay-fine', requireAuth, requireAdmin, (req: AuthenticatedRequest, res: Response) => {
-    const loan = db.loans.find((l) => l.id === req.params.id);
-    if (!loan) {
-      res.status(404).json({ error: 'Transaksi tidak ditemukan.' });
-      return;
-    }
-    if (loan.fineAmount <= 0 || loan.finePaid) {
-      res.status(400).json({ error: 'Tidak ada denda belum lunas pada transaksi ini.' });
-      return;
-    }
-    loan.finePaid = true;
-    loan.finePaymentStatus = 'verified';
-    if (loan.finePaymentProof) {
+  app.post(
+    '/api/loans/:id/extend',
+    requireAuth,
+    asyncHandler(async (req: AuthenticatedRequest, res: Response) => {
+      const loan = db.loans.find((l) => l.id === req.params.id);
+      if (!loan) {
+        res.status(404).json({ error: 'Transaksi peminjaman tidak ditemukan.' });
+        return;
+      }
+
+      if (req.session!.role !== 'admin' && loan.memberId !== req.session!.userId) {
+        res.status(403).json({ error: 'Anda tidak memiliki izin untuk memperpanjang pinjaman ini.' });
+        return;
+      }
+
+      reconcileLoansAndBooks(db, {
+        syncLocalPdfFs: storage.mode === 'local-fs',
+      });
+      if (loan.status === 'pending_approval' || loan.status === 'rejected') {
+        res.status(400).json({ error: 'Peminjaman belum disetujui (ACC) oleh petugas.' });
+        return;
+      }
+      if (loan.status === 'returned') {
+        res.status(400).json({ error: 'Buku sudah dikembalikan.' });
+        return;
+      }
+      if (loan.status === 'overdue') {
+        res.status(400).json({ error: 'Pinjaman yang terlambat tidak dapat diperpanjang otomatis.' });
+        return;
+      }
+      if (loan.extendedCount >= 1) {
+        res.status(400).json({ error: 'Batas perpanjangan maksimal 1 kali telah digunakan.' });
+        return;
+      }
+
+      const due = new Date(loan.dueAt);
+      due.setDate(due.getDate() + 7);
+      loan.dueAt = due.toISOString();
+      loan.extendedCount += 1;
+
+      const activity = recordActivity(
+        'loan:extended',
+        req.session!.name,
+        req.session!.role,
+        `Perpanjangan masa pinjam (+7 hari): ${loan.bookTitle}`,
+        `Kode ${loan.loanCode}`
+      );
+      const sync = await emitFullSync('loan:extended', activity);
+      res.json({ loan, sync });
+    })
+  );
+
+  app.post(
+    '/api/loans/:id/submit-fine-proof',
+    requireAuth,
+    asyncHandler(async (req: AuthenticatedRequest, res: Response) => {
+      const loan = db.loans.find((l) => l.id === req.params.id);
+      if (!loan) {
+        res.status(404).json({ error: 'Transaksi peminjaman tidak ditemukan.' });
+        return;
+      }
+      if (req.session!.role !== 'admin' && loan.memberId !== req.session!.userId) {
+        res.status(403).json({ error: 'Anda tidak memiliki izin untuk membayar denda pinjaman ini.' });
+        return;
+      }
+
+      reconcileLoansAndBooks(db, {
+        syncLocalPdfFs: storage.mode === 'local-fs',
+      });
+      if (loan.fineAmount <= 0 || loan.finePaid) {
+        res.status(400).json({ error: 'Tidak ada tagihan denda yang perlu dibayar pada transaksi ini.' });
+        return;
+      }
+
+      const rawMethod = req.body?.method;
+      if (rawMethod !== 'bank_transfer' && rawMethod !== 'qris') {
+        res.status(400).json({ error: 'Metode pembayaran harus Transfer Rekening atau QRIS.' });
+        return;
+      }
+      const method: FinePaymentMethod = rawMethod;
+      const channelLabel = sanitizeText(req.body?.channelLabel, 80);
+      const referenceCode = sanitizeText(req.body?.referenceCode, 64);
+      const payerName = sanitizeText(req.body?.payerName, 80) || req.session!.name;
+      const notes = sanitizeText(req.body?.notes, 200);
+      const proofFileName = sanitizeText(req.body?.proofFileName, 80) || 'bukti-pembayaran.jpg';
+      const rawProofImage = typeof req.body?.proofImageDataUrl === 'string' ? req.body.proofImageDataUrl.trim() : '';
+
+      if (!channelLabel || referenceCode.length < 3) {
+        res.status(400).json({
+          error: 'Tujuan pembayaran dan nomor referensi transaksi (minimal 3 karakter) wajib diisi.',
+        });
+        return;
+      }
+
+      const validImagePattern = /^data:image\/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$/;
+      if (!validImagePattern.test(rawProofImage) || rawProofImage.length > 650_000) {
+        res.status(400).json({
+          error: 'Bukti pembayaran harus berupa gambar PNG, JPG, atau WEBP dengan ukuran maksimal ~450KB.',
+        });
+        return;
+      }
+
+      const proof: FinePaymentProof = {
+        method,
+        channelLabel,
+        referenceCode,
+        proofImageDataUrl: rawProofImage,
+        proofFileName,
+        payerName,
+        notes: notes || undefined,
+        submittedAt: new Date().toISOString(),
+        verifiedAt: null,
+        verifiedBy: null,
+        rejectionReason: null,
+      };
+
+      loan.finePaymentStatus = 'pending_verification';
+      loan.finePaymentProof = proof;
+
+      const methodText = method === 'qris' ? 'QRIS' : 'Transfer Rekening';
+      const activity = recordActivity(
+        'fine:submitted',
+        req.session!.name,
+        req.session!.role,
+        `Mengunggah bukti bayar denda (${methodText}): Rp ${loan.fineAmount.toLocaleString('id-ID')}`,
+        `Kode ${loan.loanCode} · Ref ${referenceCode}`
+      );
+      const sync = await emitFullSync('fine:submitted', activity);
+      res.json({ loan, sync });
+    })
+  );
+
+  app.post(
+    '/api/loans/:id/pay-fine',
+    requireAuth,
+    requireAdmin,
+    asyncHandler(async (req: AuthenticatedRequest, res: Response) => {
+      const loan = db.loans.find((l) => l.id === req.params.id);
+      if (!loan) {
+        res.status(404).json({ error: 'Transaksi tidak ditemukan.' });
+        return;
+      }
+      if (loan.fineAmount <= 0 || loan.finePaid) {
+        res.status(400).json({ error: 'Tidak ada denda belum lunas pada transaksi ini.' });
+        return;
+      }
+      loan.finePaid = true;
+      loan.finePaymentStatus = 'verified';
+      if (loan.finePaymentProof) {
+        loan.finePaymentProof.verifiedAt = new Date().toISOString();
+        loan.finePaymentProof.verifiedBy = req.session!.name;
+        loan.finePaymentProof.rejectionReason = null;
+      }
+      const activity = recordActivity(
+        'fine:paid',
+        req.session!.name,
+        'admin',
+        `Pelunasan denda (${loan.memberName}): Rp ${loan.fineAmount.toLocaleString('id-ID')}`,
+        `Kode ${loan.loanCode} · ${loan.bookTitle}`
+      );
+      const sync = await emitFullSync('fine:paid', activity);
+      res.json({ loan, sync });
+    })
+  );
+
+  app.post(
+    '/api/loans/:id/reject-fine-proof',
+    requireAuth,
+    requireAdmin,
+    asyncHandler(async (req: AuthenticatedRequest, res: Response) => {
+      const loan = db.loans.find((l) => l.id === req.params.id);
+      if (!loan) {
+        res.status(404).json({ error: 'Transaksi tidak ditemukan.' });
+        return;
+      }
+      if (!loan.finePaymentProof || loan.finePaid) {
+        res.status(400).json({ error: 'Tidak ada bukti pembayaran tertunda pada transaksi ini.' });
+        return;
+      }
+      const reason =
+        sanitizeText(req.body?.reason, 200) ||
+        'Bukti transfer atau nominal tidak sesuai. Silakan unggah ulang bukti yang jelas.';
+      loan.finePaid = false;
+      loan.finePaymentStatus = 'rejected';
+      loan.finePaymentProof.rejectionReason = reason;
       loan.finePaymentProof.verifiedAt = new Date().toISOString();
       loan.finePaymentProof.verifiedBy = req.session!.name;
-      loan.finePaymentProof.rejectionReason = null;
-    }
-    const activity = recordActivity(
-      'fine:paid',
-      req.session!.name,
-      'admin',
-      `Pelunasan denda (${loan.memberName}): Rp ${loan.fineAmount.toLocaleString('id-ID')}`,
-      `Kode ${loan.loanCode} · ${loan.bookTitle}`
-    );
-    const sync = emitFullSync('fine:paid', activity);
-    res.json({ loan, sync });
-  });
 
-  app.post('/api/loans/:id/reject-fine-proof', requireAuth, requireAdmin, (req: AuthenticatedRequest, res: Response) => {
-    const loan = db.loans.find((l) => l.id === req.params.id);
-    if (!loan) {
-      res.status(404).json({ error: 'Transaksi tidak ditemukan.' });
-      return;
-    }
-    if (!loan.finePaymentProof || loan.finePaid) {
-      res.status(400).json({ error: 'Tidak ada bukti pembayaran tertunda pada transaksi ini.' });
-      return;
-    }
-    const reason =
-      sanitizeText(req.body?.reason, 200) ||
-      'Bukti transfer atau nominal tidak sesuai. Silakan unggah ulang bukti yang jelas.';
-    loan.finePaid = false;
-    loan.finePaymentStatus = 'rejected';
-    loan.finePaymentProof.rejectionReason = reason;
-    loan.finePaymentProof.verifiedAt = new Date().toISOString();
-    loan.finePaymentProof.verifiedBy = req.session!.name;
+      const activity = recordActivity(
+        'fine:rejected',
+        req.session!.name,
+        'admin',
+        `Menolak bukti bayar denda (${loan.memberName}): ${loan.loanCode}`,
+        reason
+      );
+      const sync = await emitFullSync('fine:rejected', activity);
+      res.json({ loan, sync });
+    })
+  );
 
-    const activity = recordActivity(
-      'fine:rejected',
-      req.session!.name,
-      'admin',
-      `Menolak bukti bayar denda (${loan.memberName}): ${loan.loanCode}`,
-      reason
-    );
-    const sync = emitFullSync('fine:rejected', activity);
-    res.json({ loan, sync });
-  });
+  app.post(
+    '/api/reports/generate',
+    requireAuth,
+    requireAdmin,
+    asyncHandler(async (req: AuthenticatedRequest, res: Response) => {
+      const allowedKinds: ReportKind[] = [
+        'Harian',
+        'Mingguan',
+        'Bulanan',
+        'Audit Keterlambatan',
+        'Otomatis',
+      ];
+      const kind: ReportKind = allowedKinds.includes(req.body.kind) ? req.body.kind : 'Harian';
+      const report = buildReportSnapshot(db, kind, 'manual', req.session!.name);
+      db.reports.unshift(report);
+      if (db.reports.length > 40) {
+        db.reports = db.reports.slice(0, 40);
+      }
 
-  app.post('/api/reports/generate', requireAuth, requireAdmin, (req: AuthenticatedRequest, res: Response) => {
-    const allowedKinds: ReportKind[] = [
-      'Harian',
-      'Mingguan',
-      'Bulanan',
-      'Audit Keterlambatan',
-      'Otomatis',
-    ];
-    const kind: ReportKind = allowedKinds.includes(req.body.kind) ? req.body.kind : 'Harian';
-    const report = buildReportSnapshot(db, kind, 'manual', req.session!.name);
-    db.reports.unshift(report);
-    if (db.reports.length > 40) {
-      db.reports = db.reports.slice(0, 40);
-    }
+      const activity = recordActivity(
+        'report:generated',
+        req.session!.name,
+        'admin',
+        `Membuat ${report.title}`,
+        `${report.reportCode} · ${report.metrics.activeLoans} pinjaman aktif`
+      );
+      const sync = await emitFullSync('report:generated', activity);
+      res.status(201).json({ report, sync });
+    })
+  );
 
-    const activity = recordActivity(
-      'report:generated',
-      req.session!.name,
-      'admin',
-      `Membuat ${report.title}`,
-      `${report.reportCode} · ${report.metrics.activeLoans} pinjaman aktif`
-    );
-    const sync = emitFullSync('report:generated', activity);
-    res.status(201).json({ report, sync });
-  });
+  app.put(
+    '/api/reports/schedule',
+    requireAuth,
+    requireAdmin,
+    asyncHandler(async (req: AuthenticatedRequest, res: Response) => {
+      const enabled = Boolean(req.body.enabled);
+      const freqList: ReportFrequency[] = ['daily', 'weekly', 'monthly'];
+      const frequency: ReportFrequency = freqList.includes(req.body.frequency)
+        ? req.body.frequency
+        : db.reportSchedule.frequency;
+      const hourNum = Number(req.body.runHour);
+      const runHour = Number.isFinite(hourNum) && hourNum >= 0 && hourNum <= 23 ? Math.round(hourNum) : 17;
 
-  app.put('/api/reports/schedule', requireAuth, requireAdmin, (req: AuthenticatedRequest, res: Response) => {
-    const enabled = Boolean(req.body.enabled);
-    const freqList: ReportFrequency[] = ['daily', 'weekly', 'monthly'];
-    const frequency: ReportFrequency = freqList.includes(req.body.frequency)
-      ? req.body.frequency
-      : db.reportSchedule.frequency;
-    const hourNum = Number(req.body.runHour);
-    const runHour = Number.isFinite(hourNum) && hourNum >= 0 && hourNum <= 23 ? Math.round(hourNum) : 17;
+      db.reportSchedule = {
+        ...db.reportSchedule,
+        enabled,
+        frequency,
+        runHour,
+        nextRunAt: computeNextRunAt(frequency, runHour),
+      };
 
-    db.reportSchedule = {
-      ...db.reportSchedule,
-      enabled,
-      frequency,
-      runHour,
-      nextRunAt: computeNextRunAt(frequency, runHour),
-    };
-
-    const freqText = frequency === 'daily' ? 'Harian' : frequency === 'weekly' ? 'Mingguan' : 'Bulanan';
-    const activity = recordActivity(
-      'report:generated',
-      req.session!.name,
-      'admin',
-      `Memperbarui jadwal pelaporan otomatis (${enabled ? 'Aktif' : 'Nonaktif'})`,
-      `Frekuensi ${freqText} · Pukul ${String(runHour).padStart(2, '0')}:00`
-    );
-    const sync = emitFullSync('report:schedule-updated', activity);
-    res.json({ reportSchedule: db.reportSchedule, sync });
-  });
+      const freqText = frequency === 'daily' ? 'Harian' : frequency === 'weekly' ? 'Mingguan' : 'Bulanan';
+      const activity = recordActivity(
+        'report:generated',
+        req.session!.name,
+        'admin',
+        `Memperbarui jadwal pelaporan otomatis (${enabled ? 'Aktif' : 'Nonaktif'})`,
+        `Frekuensi ${freqText} · Pukul ${String(runHour).padStart(2, '0')}:00`
+      );
+      const sync = await emitFullSync('report:schedule-updated', activity);
+      res.json({ reportSchedule: db.reportSchedule, sync });
+    })
+  );
 
   app.get('/api/reports/:id/csv', requireAuth, requireAdmin, (req: AuthenticatedRequest, res: Response) => {
     const report = db.reports.find((r) => r.id === req.params.id);
@@ -3529,36 +4061,43 @@ export function createApiApp(options?: { enableBackgroundScheduler?: boolean }) 
 
   if (options?.enableBackgroundScheduler !== false && !IS_VERCEL) {
     setInterval(() => {
-      if (!db.reportSchedule.enabled) return;
-      const nowMs = Date.now();
-      const nextRunMs = new Date(db.reportSchedule.nextRunAt).getTime();
-      if (nowMs >= nextRunMs) {
-        const kindMap: Record<ReportFrequency, ReportKind> = {
-          daily: 'Harian',
-          weekly: 'Mingguan',
-          monthly: 'Bulanan',
-        };
-        const report = buildReportSnapshot(
-          db,
-          kindMap[db.reportSchedule.frequency],
-          'auto',
-          'Penjadwal Otomatis Sistem'
-        );
-        db.reports.unshift(report);
-        db.reportSchedule.lastRunAt = new Date().toISOString();
-        db.reportSchedule.nextRunAt = computeNextRunAt(
-          db.reportSchedule.frequency,
-          db.reportSchedule.runHour
-        );
-        const activity = recordActivity(
-          'report:generated',
-          'Sistem Otomatis',
-          'system',
-          `Pelaporan otomatis selesai: ${report.title}`,
-          `${report.reportCode} · Utilisasi ${report.metrics.utilizationRate}%`
-        );
-        emitFullSync('report:auto-generated', activity);
-      }
+      void (async () => {
+        try {
+          await ensureInitialized();
+          if (!db.reportSchedule.enabled) return;
+          const nowMs = Date.now();
+          const nextRunMs = new Date(db.reportSchedule.nextRunAt).getTime();
+          if (nowMs >= nextRunMs) {
+            const kindMap: Record<ReportFrequency, ReportKind> = {
+              daily: 'Harian',
+              weekly: 'Mingguan',
+              monthly: 'Bulanan',
+            };
+            const report = buildReportSnapshot(
+              db,
+              kindMap[db.reportSchedule.frequency],
+              'auto',
+              'Penjadwal Otomatis Sistem'
+            );
+            db.reports.unshift(report);
+            db.reportSchedule.lastRunAt = new Date().toISOString();
+            db.reportSchedule.nextRunAt = computeNextRunAt(
+              db.reportSchedule.frequency,
+              db.reportSchedule.runHour
+            );
+            const activity = recordActivity(
+              'report:generated',
+              'Sistem Otomatis',
+              'system',
+              `Pelaporan otomatis selesai: ${report.title}`,
+              `${report.reportCode} · Utilisasi ${report.metrics.utilizationRate}%`
+            );
+            await emitFullSync('report:auto-generated', activity);
+          }
+        } catch {
+          // Ignore background scheduler failure
+        }
+      })();
     }, 60000);
   }
 

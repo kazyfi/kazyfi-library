@@ -213,7 +213,9 @@ export function VirtualBookReaderModal({
       setPdfDoc(null);
       setNumPages(0);
       try {
-        const res = await fetch(`/api/books/${bookId}/pdf`, {
+        const pdfVersion = encodeURIComponent(bookPdfUpdatedAt || '1');
+        const res = await fetch(`/api/books/${bookId}/pdf?v=${pdfVersion}`, {
+          cache: 'no-store',
           headers: {
             Authorization: `Bearer ${authToken}`,
           },
