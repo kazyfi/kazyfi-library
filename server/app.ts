@@ -14,6 +14,7 @@ import {
   type DailyCirculationPoint,
   type FinePaymentMethod,
   type FinePaymentProof,
+  type HeroSlide,
   type LibraryStatistics,
   type Loan,
   type Member,
@@ -28,10 +29,14 @@ dotenv.config();
 
 const FINE_PER_DAY = 2000;
 const MAX_ACTIVE_LOANS_PER_MEMBER = 3;
+const MAX_PDF_BYTES = 12 * 1024 * 1024;
+const MAX_GALLERY_IMAGE_BYTES = 8 * 1024 * 1024;
 const IS_VERCEL = process.env.VERCEL === '1';
 const DATA_DIR = IS_VERCEL
   ? path.resolve('/tmp', 'kazyfi-library-data')
   : path.resolve(process.cwd(), 'data');
+const PDF_DIR = path.resolve(DATA_DIR, 'pdfs');
+const GALLERY_DIR = path.resolve(DATA_DIR, 'gallery');
 const DB_FILE = path.resolve(DATA_DIR, 'library-db.json');
 const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
 
@@ -57,8 +62,11 @@ interface DatabaseState {
   activities: ActivityEvent[];
   reports: AutomatedReport[];
   reportSchedule: ReportSchedule;
+  heroSlides?: HeroSlide[];
   adminCredential?: AdminCredential | null;
   memberCredentials?: Record<string, MemberCredential>;
+  seededIndonesianNovelsV1?: boolean;
+  seededBookPdfsV1?: boolean;
 }
 
 interface SessionPayload {
@@ -100,7 +108,7 @@ function sanitizeBookCoverUrl(rawCover: unknown): string | null {
   if (/^data:image\/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$/.test(trimmed)) {
     return trimmed.length <= 650_000 ? trimmed : null;
   }
-  if (/^\/(?:src\/)?assets\/images\/[A-Za-z0-9_.-]+\.(?:jpg|jpeg|png|webp)$/.test(trimmed)) {
+  if (/^\/(?:src\/)?assets\/(?:images|covers)\/[A-Za-z0-9_.-]+\.(?:jpg|jpeg|png|webp|svg)$/.test(trimmed)) {
     return trimmed;
   }
   if (trimmed.length <= 500) {
@@ -114,6 +122,263 @@ function sanitizeBookCoverUrl(rawCover: unknown): string | null {
     }
   }
   return null;
+}
+
+function getDefaultHeroSlides(): HeroSlide[] {
+  const now = new Date().toISOString();
+  return [
+    {
+      id: 'sl-001',
+      imageUrl: '/src/assets/images/hero_kazyfi_library_hall_1795706793499.jpg',
+      caption: 'Atrium Utama Kazyfi Library',
+      alt: 'Atrium utama perpustakaan digital modern Kazyfi Library',
+      updatedAt: now,
+    },
+    {
+      id: 'sl-002',
+      imageUrl: '/src/assets/images/hero_indonesian_literature_archive_1797425233485.jpg',
+      caption: 'Galeri Sastra & Arsip Nusantara',
+      alt: 'Rak koleksi sastra Indonesia dan arsip pustaka dengan pencahayaan alami',
+      updatedAt: now,
+    },
+    {
+      id: 'sl-003',
+      imageUrl: '/src/assets/images/hero_digital_study_commons_1797425233433.jpg',
+      caption: 'Ruang Studi & Kolaborasi Digital',
+      alt: 'Ruang studi bersama dan fasilitas literasi digital kampus',
+      updatedAt: now,
+    },
+    {
+      id: 'sl-004',
+      imageUrl: '/src/assets/images/reading_room_digital_1795706794486.jpg',
+      caption: 'Ruang Baca Virtual Interaktif',
+      alt: 'Ruang Baca Virtual dengan fasilitas naskah digital dan audio',
+      updatedAt: now,
+    },
+    {
+      id: 'sl-005',
+      imageUrl: '/src/assets/images/hero_quiet_reading_alcove_1797425234638.jpg',
+      caption: 'Sudut Baca & Riset Mandiri',
+      alt: 'Sudut baca tenang dengan pencahayaan pagi dan pemandangan taman',
+      updatedAt: now,
+    },
+  ];
+}
+
+function sanitizeGalleryImageUrl(rawUrl: unknown): string | null {
+  if (typeof rawUrl !== 'string') return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  if (/^\/api\/gallery-images\/gal-[a-zA-Z0-9_-]{4,40}\.(?:jpg|jpeg|png|webp)$/.test(trimmed)) {
+    return trimmed;
+  }
+  if (/^\/(?:src\/)?assets\/(?:images|covers)\/[A-Za-z0-9_.-]+\.(?:jpg|jpeg|png|webp)$/.test(trimmed)) {
+    return trimmed;
+  }
+  if (/^data:image\/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$/.test(trimmed)) {
+    return trimmed.length <= 1_800_000 ? trimmed : null;
+  }
+  if (trimmed.length <= 500) {
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+        return parsed.toString();
+      }
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function detectImageFormatFromBuffer(buf: Buffer): { ext: 'png' | 'jpg' | 'webp'; mime: string } | null {
+  if (buf.length < 12) return null;
+  if (
+    buf[0] === 0x89 &&
+    buf[1] === 0x50 &&
+    buf[2] === 0x4e &&
+    buf[3] === 0x47 &&
+    buf[4] === 0x0d &&
+    buf[5] === 0x0a &&
+    buf[6] === 0x1a &&
+    buf[7] === 0x0a
+  ) {
+    return { ext: 'png', mime: 'image/png' };
+  }
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return { ext: 'jpg', mime: 'image/jpeg' };
+  }
+  if (
+    buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    buf.subarray(8, 12).toString('ascii') === 'WEBP'
+  ) {
+    return { ext: 'webp', mime: 'image/webp' };
+  }
+  return null;
+}
+
+function resolveGalleryFilePath(fileName: string): string | null {
+  if (!/^gal-[a-zA-Z0-9_-]{4,40}\.(?:jpg|jpeg|png|webp)$/.test(fileName)) {
+    return null;
+  }
+  const resolved = path.resolve(GALLERY_DIR, fileName);
+  if (!resolved.startsWith(GALLERY_DIR + path.sep)) return null;
+  return resolved;
+}
+
+function resolveBookPdfPath(bookId: string): string | null {
+  if (!/^bk-[a-zA-Z0-9_-]{1,32}$/.test(bookId)) return null;
+  const resolved = path.resolve(PDF_DIR, `${bookId}.pdf`);
+  if (!resolved.startsWith(PDF_DIR + path.sep)) return null;
+  return resolved;
+}
+
+function sanitizePdfDisplayName(rawName: unknown, fallbackId: string): string {
+  const base =
+    typeof rawName === 'string'
+      ? path
+          .basename(rawName.trim())
+          .replace(/[^a-zA-Z0-9._ -]/g, '_')
+          .slice(0, 100)
+      : '';
+  if (!base) return `${fallbackId}.pdf`;
+  return base.toLowerCase().endsWith('.pdf') ? base : `${base}.pdf`;
+}
+
+function toAsciiPdfText(input: string): string {
+  return input
+    .normalize('NFKD')
+    .replace(/[\u2014\u2013]/g, '-')
+    .replace(/[\u2018\u2019]/g, "'")
+    .replace(/[\u201C\u201D]/g, '"')
+    .replace(/[^\x20-\x7E]/g, ' ')
+    .replace(/\\/g, '\\\\')
+    .replace(/\(/g, '\\(')
+    .replace(/\)/g, '\\)');
+}
+
+function wrapLines(text: string, maxChars: number): string[] {
+  const words = text.replace(/\s+/g, ' ').trim().split(' ').filter(Boolean);
+  const lines: string[] = [];
+  let current = '';
+  for (const w of words) {
+    if (!current) {
+      current = w;
+    } else if (current.length + 1 + w.length <= maxChars) {
+      current = `${current} ${w}`;
+    } else {
+      lines.push(current);
+      current = w;
+    }
+  }
+  if (current) lines.push(current);
+  return lines;
+}
+
+function createSampleBookPdfBuffer(book: Book): Buffer {
+  const contentOps: string[] = [
+    '0.10 0.17 0.37 rg',
+    '48 740 499 58 re f',
+    '1 1 1 rg',
+    'BT /F2 11 Tf 64 776 Td (KAZYFI LIBRARY - EDISI BACA VIRTUAL RESMI) Tj ET',
+    'BT /F1 9 Tf 64 756 Td (Akses Digital Terverifikasi - Dokumen Koleksi Anggota) Tj ET',
+    '0.08 0.10 0.14 rg',
+  ];
+
+  let y = 706;
+  for (const titleLine of wrapLines(book.title, 48).slice(0, 2)) {
+    contentOps.push(`BT /F2 16 Tf 48 ${y} Td (${toAsciiPdfText(titleLine)}) Tj ET`);
+    y -= 22;
+  }
+  contentOps.push(
+    `BT /F1 10.5 Tf 48 ${y} Td (${toAsciiPdfText(`${book.author} | ${book.publisher}, ${book.year}`)}) Tj ET`
+  );
+  y -= 16;
+  contentOps.push(
+    `BT /F1 9.5 Tf 48 ${y} Td (${toAsciiPdfText(`Kategori: ${book.category} | ISBN: ${book.isbn} | Rak: ${book.shelfCode}`)}) Tj ET`
+  );
+  y -= 14;
+  contentOps.push(`0.82 0.85 0.90 RG 1 w 48 ${y} m 547 ${y} l S`);
+  y -= 24;
+
+  contentOps.push(`0.10 0.17 0.37 rg BT /F2 11 Tf 48 ${y} Td (SINOPSIS KOLEKSI) Tj ET 0.12 0.15 0.20 rg`);
+  y -= 18;
+  for (const line of wrapLines(book.synopsis, 82)) {
+    if (y < 90) break;
+    contentOps.push(`BT /F1 10.5 Tf 48 ${y} Td (${toAsciiPdfText(line)}) Tj ET`);
+    y -= 15;
+  }
+
+  y -= 14;
+  contentOps.push(`0.10 0.17 0.37 rg BT /F2 11 Tf 48 ${y} Td (NASKAH BACAAN DIGITAL) Tj ET 0.12 0.15 0.20 rg`);
+  y -= 18;
+  const excerptText = book.sampleExcerpt || book.synopsis;
+  for (const line of wrapLines(excerptText, 82)) {
+    if (y < 90) break;
+    contentOps.push(`BT /F1 10.5 Tf 48 ${y} Td (${toAsciiPdfText(line)}) Tj ET`);
+    y -= 15;
+  }
+
+  contentOps.push('0.45 0.50 0.58 rg BT /F1 8.5 Tf 48 48 Td (Kazyfi Library Digital Reading Room - Hak Akses Terlindungi untuk Peminjam Ter-ACC) Tj ET');
+
+  const streamBody = contentOps.join('\n');
+  const streamLen = Buffer.byteLength(streamBody, 'latin1');
+
+  const objects = [
+    '1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n',
+    '2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n',
+    '3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 4 0 R /Resources << /Font << /F1 5 0 R /F2 6 0 R >> >> >>\nendobj\n',
+    `4 0 obj\n<< /Length ${streamLen} >>\nstream\n${streamBody}\nendstream\nendobj\n`,
+    '5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n',
+    '6 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>\nendobj\n',
+  ];
+
+  let pdf = '%PDF-1.4\n';
+  const offsets: number[] = [0];
+  for (const obj of objects) {
+    offsets.push(Buffer.byteLength(pdf, 'latin1'));
+    pdf += obj;
+  }
+  const xrefPos = Buffer.byteLength(pdf, 'latin1');
+  pdf += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
+  for (let i = 1; i < offsets.length; i += 1) {
+    pdf += `${String(offsets[i]).padStart(10, '0')} 00000 n \n`;
+  }
+  pdf += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xrefPos}\n%%EOF\n`;
+  return Buffer.from(pdf, 'latin1');
+}
+
+function ensureSeededBookPdfs(state: DatabaseState): boolean {
+  let changed = false;
+  try {
+    fs.mkdirSync(PDF_DIR, { recursive: true });
+    const flagshipIds = ['bk-001', 'bk-009', 'bk-010', 'bk-013'];
+    for (const bookId of flagshipIds) {
+      const book = state.books.find((b) => b.id === bookId);
+      if (!book) continue;
+      const pdfPath = resolveBookPdfPath(book.id);
+      if (!pdfPath) continue;
+      if (!fs.existsSync(pdfPath)) {
+        const buf = createSampleBookPdfBuffer(book);
+        fs.writeFileSync(pdfPath, buf);
+        book.hasPdf = true;
+        book.pdfFileName = sanitizePdfDisplayName(book.title.replace(/\s+/g, '-').toLowerCase(), book.id);
+        book.pdfFileSize = buf.length;
+        book.pdfUpdatedAt = book.pdfUpdatedAt || new Date().toISOString();
+        changed = true;
+      } else if (!book.hasPdf) {
+        const stat = fs.statSync(pdfPath);
+        book.hasPdf = true;
+        book.pdfFileName = book.pdfFileName || `${book.id}.pdf`;
+        book.pdfFileSize = stat.size;
+        book.pdfUpdatedAt = book.pdfUpdatedAt || new Date().toISOString();
+        changed = true;
+      }
+    }
+  } catch {
+    // Gracefully skip if filesystem is read-only
+  }
+  return changed;
 }
 
 const DEFAULT_EXCERPTS: Record<string, string> = {
@@ -133,6 +398,30 @@ const DEFAULT_EXCERPTS: Record<string, string> = {
     'Bab 1 — Arsitektur Berbasis Kejadian: Dalam sistem informasi modern, mencatat perubahan keadaan sebagai aliran kejadian yang tidak dapat diubah memberi transparansi audit penuh sekaligus memampukan pembaruan antarmuka secara seketika.',
   'bk-008':
     'Bab 1 — Ruang Bersama di Tengah Kota: Alun-alun, selasar pasar, dan taman tepi sungai di Asia Tenggara selalu menjadi ruang demokratis tempat warga lintas usia dan latar belakang bertemu tanpa sekat ekonomi.',
+  'bk-009':
+    'Bab 1 — Sepuluh Murid Pertama: Pagi itu halaman sekolah Muhammadiyah di Belitung terasa tegang menunggu murid kesepuluh agar sekolah tua yang hampir roboh itu tidak ditutup, sementara langit timur perlahan membuka cahayanya.',
+  'bk-010':
+    'Bab 1 — Catatan Harian Seorang Terpelajar: Di pengujung abad ke-19, Minke belajar bahwa pena dan gagasan sanggup mengguncang tatanan kolonial jauh lebih kuat daripada sekadar kemarahan yang tak terucap.',
+  'bk-011':
+    'Bagian Pembuka — Radar Neptunus: Kugy melipat kertas tipis menjadi perahu kecil dan menghanyutkannya di aliran sungai, percaya bahwa setiap doa dan rahasia hati memiliki jalannya sendiri menuju samudra.',
+  'bk-012':
+    'Bab 1 — Halimunda di Tepi Laut: Di kota pelabuhan kecil yang dipenuhi kisah kelam sekaligus keajaiban, sejarah keluarga Dewi Ayu berputar melintasi masa kolonial, pendudukan, hingga kemerdekaan.',
+  'bk-013':
+    'Prolog — Di Dasar Samudra: Namaku Biru Laut; di bawah permukaan air yang sunyi dan dingin, aku menghitung waktu sembari mengingat aroma masakan ibu, tumpukan buku terlarang, dan sahabat-sahabatku.',
+  'bk-014':
+    'Bab 1 — Man Jadda Wajada: Di bawah menara masjid Pondok Madani yang menjulang ke langit senja, lima sahabat menatap awan yang membentuk benua-benua jauh, berjanji menaklukkan dunia dengan ilmu.',
+  'bk-015':
+    'Bab 1 — Tentang Mengingat dan Melupakan: Lail berdiri di ruang terapi saraf abad ke-21, menimbang apakah kenangan tentang Esok dan hujan yang mempertemukan mereka pantas dihapus demi ketenangan hati.',
+  'bk-016':
+    'Catatan Milea — Jalan Buah Batu 1990: Bandung waktu itu masih sejuk oleh gerimis sore ketika seorang siswa bermotor tua mendekat dan melontarkan ramalan jenaka bahwa kami akan bertemu di kantin.',
+  'bk-017':
+    'Bagian Pertama — Paris, 1965: Dimas Suryo tidak pernah menyangka perjalanan jurnalistiknya menuju Chili akan terhenti di Paris dan menjadikannya eksil politik yang merindukan aroma tanah air.',
+  'bk-018':
+    'Bagian Awal — Tabah dan Arif: Tak ada yang lebih tabah dari hujan bulan Juni, yang diam-diam menunda rintik rindunya kepada pohon berbunga itu hingga waktu merangkai jawabannya sendiri.',
+  'bk-019':
+    'Kisah Pertama — Tiara dan Secangkir Ben: Di kedai Filosofi Kopi, Ben meracik setiap biji nusantara seperti mencari rumus kehidupan yang sempurna, hingga suatu tantangan sederhana mengubah cara pandangnya.',
+  'bk-020':
+    'Bab 1 — Padang di Awal Abad: Sitti Nurbaya dan Samsulbahri menumbuhkan harapan di tepian pantai Padang sebelum utang budi dan kuasa Datuk Meringgih memisahkan jalan hidup mereka.',
 };
 
 function daysFromNow(offsetDays: number): string {
@@ -153,6 +442,13 @@ function reconcileLoansAndBooks(state: DatabaseState): void {
   const activeCountByBook = new Map<string, number>();
 
   for (const loan of state.loans) {
+    if (loan.status === 'rejected') {
+      continue;
+    }
+    if (loan.status === 'pending_approval') {
+      loan.fineAmount = 0;
+      continue;
+    }
     if (loan.returnedAt) {
       loan.status = 'returned';
       continue;
@@ -185,6 +481,22 @@ function reconcileLoansAndBooks(state: DatabaseState): void {
       book.sampleExcerpt =
         DEFAULT_EXCERPTS[book.id] ||
         `Cuplikan Pembuka — ${book.title}: ${book.synopsis}`;
+    }
+    const pdfPath = resolveBookPdfPath(book.id);
+    if (pdfPath && fs.existsSync(pdfPath)) {
+      book.hasPdf = true;
+      if (!book.pdfFileSize) {
+        try {
+          book.pdfFileSize = fs.statSync(pdfPath).size;
+        } catch {
+          // ignore
+        }
+      }
+      if (!book.pdfFileName) {
+        book.pdfFileName = `${book.id}.pdf`;
+      }
+    } else {
+      book.hasPdf = false;
     }
     const rStat = reviewStats.get(book.id);
     book.ratingCount = rStat?.count ?? 0;
@@ -512,6 +824,222 @@ function createInitialSeedState(): DatabaseState {
       borrowCount: 12,
       createdAt: daysFromNow(-20),
     },
+    {
+      id: 'bk-009',
+      isbn: '978-979-306-279-2',
+      title: 'Laskar Pelangi',
+      author: 'Andrea Hirata',
+      publisher: 'Bentang Pustaka',
+      year: 2005,
+      category: 'Sastra & Fiksi',
+      shelfCode: 'RAK-D2',
+      totalCopies: 6,
+      availableCopies: 6,
+      coverUrl: '/src/assets/images/cover_laskar_pelangi_1797421176681.jpg',
+      synopsis:
+        'Kisah inspiratif sepuluh anak Belitung di SD Muhammadiyah yang berjuang mengejar mimpi dengan penuh persahabatan, ketekunan, dan harapan di tengah keterbatasan.',
+      sampleExcerpt: DEFAULT_EXCERPTS['bk-009'],
+      borrowCount: 46,
+      createdAt: daysFromNow(-18),
+    },
+    {
+      id: 'bk-010',
+      isbn: '978-979-973-123-4',
+      title: 'Bumi Manusia',
+      author: 'Pramoedya Ananta Toer',
+      publisher: 'Lentera Dipantara',
+      year: 1980,
+      category: 'Sastra & Fiksi',
+      shelfCode: 'RAK-D3',
+      totalCopies: 5,
+      availableCopies: 5,
+      coverUrl: '/src/assets/images/cover_bumi_manusia_1797421177446.jpg',
+      synopsis:
+        'Roman sejarah tetralogi Pulau Buru tentang Minke, pemuda pribumi terpelajar yang menghadapi ketimpangan kolonial Hindia Belanda bersama Nyai Ontosoroh dan Annelies.',
+      sampleExcerpt: DEFAULT_EXCERPTS['bk-010'],
+      borrowCount: 44,
+      createdAt: daysFromNow(-17),
+    },
+    {
+      id: 'bk-011',
+      isbn: '978-979-122-778-0',
+      title: 'Perahu Kertas',
+      author: 'Dee Lestari',
+      publisher: 'Bentang Pustaka',
+      year: 2009,
+      category: 'Sastra & Fiksi',
+      shelfCode: 'RAK-D4',
+      totalCopies: 5,
+      availableCopies: 5,
+      coverUrl: '/src/assets/images/cover_perahu_kertas_1797421175770.jpg',
+      synopsis:
+        'Perjalanan Kugy dan Keenan menemukan jati diri di antara dunia dongeng, seni lukis, persahabatan, dan cinta yang menempuh arus waktu seperti perahu kertas.',
+      sampleExcerpt: DEFAULT_EXCERPTS['bk-011'],
+      borrowCount: 38,
+      createdAt: daysFromNow(-16),
+    },
+    {
+      id: 'bk-012',
+      isbn: '978-602-031-258-3',
+      title: 'Cantik Itu Luka',
+      author: 'Eka Kurniawan',
+      publisher: 'Gramedia Pustaka Utama',
+      year: 2002,
+      category: 'Sastra & Fiksi',
+      shelfCode: 'RAK-D5',
+      totalCopies: 4,
+      availableCopies: 4,
+      coverUrl: '/src/assets/images/cover_cantik_itu_luka_1797421177764.jpg',
+      synopsis:
+        'Karya sastra realisme magis yang memadukan tragedi sejarah Indonesia, mitos pesisir, dan kisah keluarga Dewi Ayu di kota imajiner Halimunda.',
+      sampleExcerpt: DEFAULT_EXCERPTS['bk-012'],
+      borrowCount: 35,
+      createdAt: daysFromNow(-15),
+    },
+    {
+      id: 'bk-013',
+      isbn: '978-602-424-694-5',
+      title: 'Laut Bercerita',
+      author: 'Leila S. Chudori',
+      publisher: 'Kepustakaan Populer Gramedia',
+      year: 2017,
+      category: 'Sastra & Fiksi',
+      shelfCode: 'RAK-D6',
+      totalCopies: 6,
+      availableCopies: 6,
+      coverUrl: '/src/assets/images/cover_laut_bercerita_1797421176226.jpg',
+      synopsis:
+        'Novel menyentuh tentang perjuangan aktivis mahasiswa tahun 1998, persahabatan Biru Laut bersama rekan-rekannya, serta keteguhan keluarga yang terus mencari keadilan.',
+      sampleExcerpt: DEFAULT_EXCERPTS['bk-013'],
+      borrowCount: 49,
+      createdAt: daysFromNow(-14),
+    },
+    {
+      id: 'bk-014',
+      isbn: '978-979-224-861-6',
+      title: 'Negeri 5 Menara',
+      author: 'Ahmad Fuadi',
+      publisher: 'Gramedia Pustaka Utama',
+      year: 2009,
+      category: 'Sastra & Fiksi',
+      shelfCode: 'RAK-D7',
+      totalCopies: 5,
+      availableCopies: 5,
+      coverUrl: '/src/assets/images/cover_negeri_5_menara_1797421176186.jpg',
+      synopsis:
+        'Kisah Alif dan lima sahabatnya menimba ilmu di Pondok Madani dengan semangat man jadda wajada—siapa yang bersungguh-sungguh pasti akan berhasil.',
+      sampleExcerpt: DEFAULT_EXCERPTS['bk-014'],
+      borrowCount: 37,
+      createdAt: daysFromNow(-13),
+    },
+    {
+      id: 'bk-015',
+      isbn: '978-602-032-478-4',
+      title: 'Hujan',
+      author: 'Tere Liye',
+      publisher: 'Gramedia Pustaka Utama',
+      year: 2016,
+      category: 'Sastra & Fiksi',
+      shelfCode: 'RAK-D8',
+      totalCopies: 5,
+      availableCopies: 5,
+      coverUrl: '/assets/covers/hujan_tere_liye.svg',
+      synopsis:
+        'Kisah persahabatan, bencana alam, dan teknologi penghapus memori antara Lail dan Esok di dunia masa depan yang penuh pengorbanan serta ketegaran.',
+      sampleExcerpt: DEFAULT_EXCERPTS['bk-015'],
+      borrowCount: 33,
+      createdAt: daysFromNow(-12),
+    },
+    {
+      id: 'bk-016',
+      isbn: '978-602-787-041-3',
+      title: 'Dilan: Dia Adalah Dilanku Tahun 1990',
+      author: 'Pidi Baiq',
+      publisher: 'Pastel Books',
+      year: 2014,
+      category: 'Sastra & Fiksi',
+      shelfCode: 'RAK-D9',
+      totalCopies: 4,
+      availableCopies: 4,
+      coverUrl: '/assets/covers/dilan_1990.svg',
+      synopsis:
+        'Nostalgia masa SMA di Bandung tahun 1990 melalui sudut pandang Milea tentang sosok Dilan yang unik, puitis, jenaka, dan tak terduga.',
+      sampleExcerpt: DEFAULT_EXCERPTS['bk-016'],
+      borrowCount: 31,
+      createdAt: daysFromNow(-11),
+    },
+    {
+      id: 'bk-017',
+      isbn: '978-979-910-515-8',
+      title: 'Pulang',
+      author: 'Leila S. Chudori',
+      publisher: 'Kepustakaan Populer Gramedia',
+      year: 2012,
+      category: 'Sastra & Fiksi',
+      shelfCode: 'RAK-D10',
+      totalCopies: 4,
+      availableCopies: 4,
+      coverUrl: '/assets/covers/pulang_leila_chudori.svg',
+      synopsis:
+        'Drama keluarga lintas generasi para eksil Indonesia di Paris pascaperistiwa 1965, mengisahkan rindu akan tanah air, identitas, dan makna kata pulang.',
+      sampleExcerpt: DEFAULT_EXCERPTS['bk-017'],
+      borrowCount: 29,
+      createdAt: daysFromNow(-10),
+    },
+    {
+      id: 'bk-018',
+      isbn: '978-602-031-843-1',
+      title: 'Hujan Bulan Juni',
+      author: 'Sapardi Djoko Damono',
+      publisher: 'Gramedia Pustaka Utama',
+      year: 2015,
+      category: 'Sastra & Fiksi',
+      shelfCode: 'RAK-D11',
+      totalCopies: 4,
+      availableCopies: 4,
+      coverUrl: '/assets/covers/hujan_bulan_juni.svg',
+      synopsis:
+        'Novel liris pengembangan puisi ikonik karya Sapardi Djoko Damono tentang kisah cinta Sarwono dan Pingkan yang berbalut budaya Jawa, Manado, dan Jepang.',
+      sampleExcerpt: DEFAULT_EXCERPTS['bk-018'],
+      borrowCount: 27,
+      createdAt: daysFromNow(-9),
+    },
+    {
+      id: 'bk-019',
+      isbn: '978-979-306-291-4',
+      title: 'Filosofi Kopi',
+      author: 'Dee Lestari',
+      publisher: 'Bentang Pustaka',
+      year: 2006,
+      category: 'Sastra & Fiksi',
+      shelfCode: 'RAK-D12',
+      totalCopies: 4,
+      availableCopies: 4,
+      coverUrl: '/assets/covers/filosofi_kopi.svg',
+      synopsis:
+        'Kumpulan cerita bernuansa reflektif tentang pencarian makna kesempurnaan hidup melalui racikan kopi Ben dan Jody serta renungan puitis tentang cinta dan takdir.',
+      sampleExcerpt: DEFAULT_EXCERPTS['bk-019'],
+      borrowCount: 26,
+      createdAt: daysFromNow(-8),
+    },
+    {
+      id: 'bk-020',
+      isbn: '978-979-407-167-0',
+      title: 'Sitti Nurbaya: Kasih Tak Sampai',
+      author: 'Marah Rusli',
+      publisher: 'Balai Pustaka',
+      year: 1922,
+      category: 'Sastra & Fiksi',
+      shelfCode: 'RAK-D13',
+      totalCopies: 4,
+      availableCopies: 4,
+      coverUrl: '/assets/covers/sitti_nurbaya.svg',
+      synopsis:
+        'Karya sastra klasik Angkatan Balai Pustaka yang memotret benturan tradisi adat, kehormatan keluarga, dan cinta sejati antara Sitti Nurbaya dan Samsulbahri.',
+      sampleExcerpt: DEFAULT_EXCERPTS['bk-020'],
+      borrowCount: 24,
+      createdAt: daysFromNow(-7),
+    },
   ];
 
   const members: Member[] = [
@@ -813,6 +1341,33 @@ function createInitialSeedState(): DatabaseState {
       comment: 'Ilustrasi mekanika orbitnya membantu memahami peta langit selatan.',
       createdAt: daysFromNow(-1),
     },
+    {
+      id: 'rev-005',
+      bookId: 'bk-009',
+      memberId: 'mem-004',
+      memberName: 'Dewi Anggraini',
+      rating: 5,
+      comment: 'Kisah Laskar Pelangi selalu menghangatkan hati dan penuh semangat pendidikan.',
+      createdAt: daysFromNow(-3),
+    },
+    {
+      id: 'rev-006',
+      bookId: 'bk-013',
+      memberId: 'mem-002',
+      memberName: 'Nadia Putri',
+      rating: 5,
+      comment: 'Penuturan Laut Bercerita sangat emosional, kuat secara sejarah, dan sulit dilupakan.',
+      createdAt: daysFromNow(-2),
+    },
+    {
+      id: 'rev-007',
+      bookId: 'bk-010',
+      memberId: 'mem-001',
+      memberName: 'Budi Santoso',
+      rating: 5,
+      comment: 'Karya monumental Pramoedya yang wajib dibaca oleh setiap pencinta sastra Indonesia.',
+      createdAt: daysFromNow(-1),
+    },
   ];
 
   const reservations: Reservation[] = [];
@@ -873,10 +1428,14 @@ function createInitialSeedState(): DatabaseState {
     activities,
     reports: [],
     reportSchedule,
+    heroSlides: getDefaultHeroSlides(),
     adminCredential: null,
     memberCredentials: {},
+    seededIndonesianNovelsV1: true,
+    seededBookPdfsV1: true,
   };
 
+  ensureSeededBookPdfs(initialState);
   reconcileLoansAndBooks(initialState);
   initialState.reports.push(
     buildReportSnapshot(initialState, 'Harian', 'auto', 'Penjadwal Otomatis Sistem')
@@ -909,8 +1468,29 @@ function normalizeLoadedState(rawState: Partial<DatabaseState>): DatabaseState {
     }
   }
 
+  let books = Array.isArray(rawState.books) ? [...rawState.books] : [...seed.books];
+  const needsNovelPackMigration = !rawState.seededIndonesianNovelsV1;
+  if (needsNovelPackMigration) {
+    const existingIds = new Set(books.map((b) => b.id));
+    for (const seededBook of seed.books) {
+      if (!existingIds.has(seededBook.id)) {
+        books.push(seededBook);
+      }
+    }
+  }
+
+  let reviews = Array.isArray(rawState.reviews) ? [...rawState.reviews] : [...seed.reviews];
+  if (needsNovelPackMigration) {
+    const existingReviewIds = new Set(reviews.map((r) => r.id));
+    for (const seededReview of seed.reviews) {
+      if (!existingReviewIds.has(seededReview.id)) {
+        reviews.push(seededReview);
+      }
+    }
+  }
+
   const state: DatabaseState = {
-    books: Array.isArray(rawState.books) ? rawState.books : seed.books,
+    books,
     members: Array.isArray(rawState.members)
       ? rawState.members.map((m) => ({
           ...m,
@@ -928,13 +1508,47 @@ function normalizeLoadedState(rawState: Partial<DatabaseState>): DatabaseState {
         }))
       : seed.loans,
     reservations: Array.isArray(rawState.reservations) ? rawState.reservations : [],
-    reviews: Array.isArray(rawState.reviews) ? rawState.reviews : seed.reviews,
+    reviews,
     activities: Array.isArray(rawState.activities) ? rawState.activities : seed.activities,
     reports: Array.isArray(rawState.reports) ? rawState.reports : seed.reports,
     reportSchedule: rawState.reportSchedule ?? seed.reportSchedule,
+    heroSlides:
+      Array.isArray(rawState.heroSlides) && rawState.heroSlides.length > 0
+        ? rawState.heroSlides
+            .map((slide, idx) => {
+              const safeUrl = sanitizeGalleryImageUrl(slide?.imageUrl);
+              if (!safeUrl) return null;
+              return {
+                id:
+                  typeof slide?.id === 'string' && slide.id.trim()
+                    ? slide.id.trim().slice(0, 40)
+                    : `sl-${idx + 1}`,
+                imageUrl: safeUrl,
+                caption: sanitizeText(slide?.caption, 100) || `Galeri Kazyfi ${idx + 1}`,
+                alt:
+                  sanitizeText(slide?.alt, 180) ||
+                  sanitizeText(slide?.caption, 100) ||
+                  'Galeri Kazyfi Library',
+                updatedAt:
+                  typeof slide?.updatedAt === 'string'
+                    ? slide.updatedAt
+                    : new Date().toISOString(),
+              } satisfies HeroSlide;
+            })
+            .filter((s): s is HeroSlide => Boolean(s))
+        : seed.heroSlides,
     adminCredential,
     memberCredentials,
+    seededIndonesianNovelsV1: true,
+    seededBookPdfsV1: Boolean(rawState.seededBookPdfsV1),
   };
+  if (!state.heroSlides || state.heroSlides.length === 0) {
+    state.heroSlides = getDefaultHeroSlides();
+  }
+  if (!rawState.seededBookPdfsV1) {
+    ensureSeededBookPdfs(state);
+    state.seededBookPdfsV1 = true;
+  }
   reconcileLoansAndBooks(state);
   return state;
 }
@@ -942,6 +1556,8 @@ function normalizeLoadedState(rawState: Partial<DatabaseState>): DatabaseState {
 function loadDatabase(): DatabaseState {
   try {
     fs.mkdirSync(DATA_DIR, { recursive: true });
+    fs.mkdirSync(PDF_DIR, { recursive: true });
+    fs.mkdirSync(GALLERY_DIR, { recursive: true });
     if (!fs.existsSync(DB_FILE)) {
       const seeded = createInitialSeedState();
       saveDatabase(seeded);
@@ -949,7 +1565,11 @@ function loadDatabase(): DatabaseState {
     }
     const raw = fs.readFileSync(DB_FILE, 'utf-8');
     const parsed = JSON.parse(raw) as Partial<DatabaseState>;
-    return normalizeLoadedState(parsed);
+    const normalized = normalizeLoadedState(parsed);
+    if (!parsed.seededIndonesianNovelsV1 || !parsed.seededBookPdfsV1) {
+      saveDatabase(normalized);
+    }
+    return normalized;
   } catch {
     return createInitialSeedState();
   }
@@ -1102,7 +1722,18 @@ function issueAdminSessionResponse(username: string) {
 export function createApiApp(options?: { enableBackgroundScheduler?: boolean }) {
   const db = loadDatabase();
   const app = express();
-  app.use(express.json({ limit: '1mb' }));
+  const standardJsonParser = express.json({ limit: '1mb' });
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    if (
+      (req.method === 'POST' && /^\/api\/books\/[^/]+\/pdf$/i.test(req.path)) ||
+      (req.method === 'POST' && req.path === '/api/gallery/upload') ||
+      (req.method === 'PUT' && req.path === '/api/gallery')
+    ) {
+      next();
+      return;
+    }
+    standardJsonParser(req, res, next);
+  });
 
   const sseClients = new Set<Response>();
 
@@ -1150,6 +1781,7 @@ export function createApiApp(options?: { enableBackgroundScheduler?: boolean }) 
       activities: db.activities,
       reports: db.reports,
       reportSchedule: db.reportSchedule,
+      heroSlides: db.heroSlides ?? getDefaultHeroSlides(),
       stats,
       connectedClients: Math.max(1, sseClients.size),
     };
@@ -1489,9 +2121,187 @@ export function createApiApp(options?: { enableBackgroundScheduler?: boolean }) 
       activities: db.activities,
       reports: db.reports,
       reportSchedule: db.reportSchedule,
+      heroSlides: db.heroSlides ?? getDefaultHeroSlides(),
       stats,
       connectedClients: Math.max(1, sseClients.size),
     });
+  });
+
+  // Homepage Gallery Image Delivery & Admin Management
+  app.get('/api/gallery-images/:fileName', (req: Request, res: Response) => {
+    const filePath = resolveGalleryFilePath(req.params.fileName);
+    if (!filePath || !fs.existsSync(filePath)) {
+      res.status(404).json({ error: 'Foto galeri tidak ditemukan.' });
+      return;
+    }
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    res.sendFile(filePath);
+  });
+
+  app.post(
+    '/api/gallery/upload',
+    express.raw({
+      type: ['image/jpeg', 'image/jpg', 'image/png', 'image/webp'],
+      limit: '10mb',
+    }),
+    express.json({ limit: '10mb' }),
+    requireAuth,
+    requireAdmin,
+    (req: AuthenticatedRequest, res: Response) => {
+      let imageBuffer: Buffer | null = null;
+      if (Buffer.isBuffer(req.body)) {
+        imageBuffer = req.body;
+      } else if (typeof req.body?.imageDataUrl === 'string') {
+        const match = /^data:image\/(?:png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=\s]+)$/i.exec(
+          req.body.imageDataUrl.trim()
+        );
+        if (match) {
+          imageBuffer = Buffer.from(match[1].replace(/\s+/g, ''), 'base64');
+        }
+      }
+
+      if (!imageBuffer || imageBuffer.length < 32 || imageBuffer.length > MAX_GALLERY_IMAGE_BYTES) {
+        res.status(400).json({
+          error: 'Ukuran foto tidak valid atau melebihi batas maksimal 8 MB.',
+        });
+        return;
+      }
+
+      const detected = detectImageFormatFromBuffer(imageBuffer);
+      if (!detected) {
+        res.status(400).json({
+          error: 'Format foto tidak didukung. Harap unggah gambar JPG, PNG, atau WEBP asli.',
+        });
+        return;
+      }
+
+      const fileName = `gal-${crypto.randomUUID().slice(0, 12)}.${detected.ext}`;
+      const targetPath = resolveGalleryFilePath(fileName);
+      if (!targetPath) {
+        res.status(500).json({ error: 'Gagal menyiapkan jalur penyimpanan foto galeri.' });
+        return;
+      }
+
+      try {
+        fs.mkdirSync(GALLERY_DIR, { recursive: true });
+        const tempPath = `${targetPath}.${crypto.randomUUID().slice(0, 8)}.tmp`;
+        fs.writeFileSync(tempPath, imageBuffer);
+        fs.renameSync(tempPath, targetPath);
+      } catch {
+        res.status(500).json({ error: 'Gagal menyimpan foto galeri ke server.' });
+        return;
+      }
+
+      res.status(201).json({
+        imageUrl: `/api/gallery-images/${fileName}`,
+        size: imageBuffer.length,
+        mime: detected.mime,
+      });
+    }
+  );
+
+  app.put(
+    '/api/gallery',
+    express.json({ limit: '4mb' }),
+    requireAuth,
+    requireAdmin,
+    (req: AuthenticatedRequest, res: Response) => {
+      const rawSlides = req.body?.slides;
+      if (!Array.isArray(rawSlides) || rawSlides.length === 0) {
+        res.status(400).json({ error: 'Galeri beranda wajib memiliki minimal 1 foto slide.' });
+        return;
+      }
+      if (rawSlides.length > 10) {
+        res.status(400).json({ error: 'Maksimal 10 foto slide pada galeri beranda.' });
+        return;
+      }
+
+      const now = new Date().toISOString();
+      const validatedSlides: HeroSlide[] = [];
+      for (let i = 0; i < rawSlides.length; i += 1) {
+        const item = rawSlides[i] as Partial<HeroSlide> | null;
+        const safeImageUrl = sanitizeGalleryImageUrl(item?.imageUrl);
+        if (!safeImageUrl) {
+          res.status(400).json({
+            error: `Foto pada slide ke-${i + 1} tidak valid. Gunakan file JPG/PNG/WEBP atau URL https:// yang sah.`,
+          });
+          return;
+        }
+        const rawId =
+          typeof item?.id === 'string'
+            ? item.id.trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 40)
+            : '';
+        const caption = sanitizeText(item?.caption, 100) || `Galeri Kazyfi ${i + 1}`;
+        const alt = sanitizeText(item?.alt, 180) || caption;
+        validatedSlides.push({
+          id: rawId || `sl-${crypto.randomUUID().slice(0, 8)}`,
+          imageUrl: safeImageUrl,
+          caption,
+          alt,
+          updatedAt: now,
+        });
+      }
+
+      db.heroSlides = validatedSlides;
+
+      // Clean up orphaned uploaded gallery files that are no longer referenced
+      const usedGalleryFiles = new Set(
+        validatedSlides
+          .map((s) => s.imageUrl)
+          .filter((u) => u.startsWith('/api/gallery-images/'))
+          .map((u) => u.slice('/api/gallery-images/'.length))
+      );
+      try {
+        if (fs.existsSync(GALLERY_DIR)) {
+          for (const existingFile of fs.readdirSync(GALLERY_DIR)) {
+            if (!usedGalleryFiles.has(existingFile)) {
+              const orphanPath = resolveGalleryFilePath(existingFile);
+              if (orphanPath && fs.existsSync(orphanPath)) {
+                fs.unlinkSync(orphanPath);
+              }
+            }
+          }
+        }
+      } catch {
+        // Ignore non-critical orphan cleanup error
+      }
+
+      const activity = recordActivity(
+        'gallery:updated',
+        req.session!.name,
+        'admin',
+        `Memperbarui galeri foto beranda (${validatedSlides.length} slide)`,
+        validatedSlides.map((s) => s.caption).slice(0, 3).join(' · ')
+      );
+      const sync = emitFullSync('gallery:updated', activity);
+      res.json({ heroSlides: db.heroSlides, sync });
+    }
+  );
+
+  app.post('/api/gallery/reset', requireAuth, requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+    db.heroSlides = getDefaultHeroSlides();
+    try {
+      if (fs.existsSync(GALLERY_DIR)) {
+        for (const existingFile of fs.readdirSync(GALLERY_DIR)) {
+          const orphanPath = resolveGalleryFilePath(existingFile);
+          if (orphanPath && fs.existsSync(orphanPath)) {
+            fs.unlinkSync(orphanPath);
+          }
+        }
+      }
+    } catch {
+      // Ignore cleanup error
+    }
+    const activity = recordActivity(
+      'gallery:updated',
+      req.session!.name,
+      'admin',
+      'Memulihkan galeri foto bawaan beranda (5 slide)',
+      'Galeri arsitektur & ruang baca Kazyfi Library'
+    );
+    const sync = emitFullSync('gallery:updated', activity);
+    res.json({ heroSlides: db.heroSlides, sync });
   });
 
   app.post('/api/books', requireAuth, requireAdmin, (req: AuthenticatedRequest, res: Response) => {
@@ -1575,7 +2385,7 @@ export function createApiApp(options?: { enableBackgroundScheduler?: boolean }) 
     }
 
     const activeLoansCount = db.loans.filter(
-      (l) => l.bookId === book.id && l.status !== 'returned'
+      (l) => l.bookId === book.id && (l.status === 'active' || l.status === 'overdue')
     ).length;
 
     const title = sanitizeText(req.body.title, 140) || book.title;
@@ -1652,6 +2462,184 @@ export function createApiApp(options?: { enableBackgroundScheduler?: boolean }) 
     res.json({ book, sync });
   });
 
+  app.post(
+    '/api/books/:id/pdf',
+    express.raw({ type: 'application/pdf', limit: '16mb' }),
+    express.json({ limit: '20mb' }),
+    requireAuth,
+    requireAdmin,
+    (req: AuthenticatedRequest, res: Response) => {
+      const book = db.books.find((b) => b.id === req.params.id);
+      if (!book) {
+        res.status(404).json({ error: 'Buku tidak ditemukan.' });
+        return;
+      }
+
+      const pdfPath = resolveBookPdfPath(book.id);
+      if (!pdfPath) {
+        res.status(400).json({ error: 'ID koleksi tidak valid untuk penyimpanan PDF.' });
+        return;
+      }
+
+      let pdfBuffer: Buffer | null = null;
+      let rawFileName: unknown = req.body?.fileName;
+
+      if (Buffer.isBuffer(req.body)) {
+        pdfBuffer = req.body;
+        const headerName = req.headers['x-pdf-filename'];
+        if (typeof headerName === 'string' && headerName.trim()) {
+          try {
+            rawFileName = decodeURIComponent(headerName.trim());
+          } catch {
+            rawFileName = headerName.trim();
+          }
+        }
+      } else {
+        const rawInput =
+          typeof req.body?.pdfDataUrl === 'string'
+            ? req.body.pdfDataUrl.trim()
+            : typeof req.body?.pdfBase64 === 'string'
+            ? req.body.pdfBase64.trim()
+            : '';
+        if (!rawInput) {
+          res.status(400).json({ error: 'File PDF wajib dipilih.' });
+          return;
+        }
+
+        let base64Part = rawInput;
+        if (rawInput.startsWith('data:')) {
+          const match = /^data:[^,]*;base64,([A-Za-z0-9+/=\s]+)$/i.exec(rawInput);
+          if (!match) {
+            res.status(400).json({ error: 'Format file harus berupa dokumen PDF (.pdf).' });
+            return;
+          }
+          base64Part = match[1].replace(/\s+/g, '');
+        }
+        pdfBuffer = Buffer.from(base64Part, 'base64');
+      }
+
+      if (!pdfBuffer || pdfBuffer.length < 32 || pdfBuffer.length > MAX_PDF_BYTES) {
+        res.status(400).json({
+          error: 'Ukuran berkas PDF tidak valid atau melebihi batas maksimal 12 MB.',
+        });
+        return;
+      }
+
+      const headerPos = pdfBuffer.subarray(0, 64).indexOf('%PDF-');
+      if (headerPos === -1 || headerPos > 16) {
+        res.status(400).json({
+          error: 'Isi berkas tidak valid. Pastikan file merupakan dokumen PDF asli (%PDF-).',
+        });
+        return;
+      }
+
+      try {
+        fs.mkdirSync(PDF_DIR, { recursive: true });
+        const tempPdfPath = `${pdfPath}.${crypto.randomUUID().slice(0, 8)}.tmp`;
+        fs.writeFileSync(tempPdfPath, pdfBuffer);
+        fs.renameSync(tempPdfPath, pdfPath);
+      } catch {
+        res.status(500).json({ error: 'Gagal menyimpan berkas PDF ke penyimpanan server.' });
+        return;
+      }
+
+      const displayName = sanitizePdfDisplayName(rawFileName, book.id);
+      book.hasPdf = true;
+      book.pdfFileName = displayName;
+      book.pdfFileSize = pdfBuffer.length;
+      book.pdfUpdatedAt = new Date().toISOString();
+
+      const activity = recordActivity(
+        'book:pdf-updated',
+        req.session!.name,
+        'admin',
+        `Mengunggah berkas PDF virtual: ${book.title}`,
+        `${displayName} · ${(pdfBuffer.length / 1024).toFixed(0)} KB`
+      );
+      const sync = emitFullSync('book:pdf-updated', activity);
+      res.json({ book, sync });
+    }
+  );
+
+  app.delete('/api/books/:id/pdf', requireAuth, requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+    const book = db.books.find((b) => b.id === req.params.id);
+    if (!book) {
+      res.status(404).json({ error: 'Buku tidak ditemukan.' });
+      return;
+    }
+
+    const pdfPath = resolveBookPdfPath(book.id);
+    if (pdfPath && fs.existsSync(pdfPath)) {
+      try {
+        fs.unlinkSync(pdfPath);
+      } catch {
+        // Ignore if already removed
+      }
+    }
+
+    book.hasPdf = false;
+    delete book.pdfFileName;
+    delete book.pdfFileSize;
+    delete book.pdfUpdatedAt;
+
+    const activity = recordActivity(
+      'book:pdf-updated',
+      req.session!.name,
+      'admin',
+      `Menghapus berkas PDF virtual: ${book.title}`,
+      `ISBN ${book.isbn}`
+    );
+    const sync = emitFullSync('book:pdf-updated', activity);
+    res.json({ book, sync });
+  });
+
+  app.get('/api/books/:id/pdf', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    const book = db.books.find((b) => b.id === req.params.id);
+    if (!book) {
+      res.status(404).json({ error: 'Buku tidak ditemukan.' });
+      return;
+    }
+
+    reconcileLoansAndBooks(db);
+
+    if (req.session!.role !== 'admin') {
+      const member = db.members.find((m) => m.id === req.session!.userId);
+      if (!member || member.status !== 'active') {
+        res.status(403).json({ error: 'Keanggotaan Anda tidak aktif atau ditangguhkan.' });
+        return;
+      }
+
+      const hasApprovedActiveLoan = db.loans.some(
+        (l) =>
+          l.bookId === book.id &&
+          l.memberId === member.id &&
+          (l.status === 'active' || l.status === 'overdue')
+      );
+      if (!hasApprovedActiveLoan) {
+        res.status(403).json({
+          error:
+            'Akses virtual ditolak. Pengajuan peminjaman buku harus disetujui (ACC) oleh petugas dan berstatus aktif.',
+        });
+        return;
+      }
+    }
+
+    const pdfPath = resolveBookPdfPath(book.id);
+    if (!pdfPath || !fs.existsSync(pdfPath)) {
+      res.status(404).json({
+        error: 'Berkas PDF untuk koleksi ini belum diunggah oleh petugas pustaka.',
+      });
+      return;
+    }
+
+    const downloadName = sanitizePdfDisplayName(book.pdfFileName, book.id).replace(/"/g, '');
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `inline; filename="${downloadName}"`);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'no-store');
+    res.sendFile(pdfPath);
+  });
+
   app.delete('/api/books/:id', requireAuth, requireAdmin, (req: AuthenticatedRequest, res: Response) => {
     const idx = db.books.findIndex((b) => b.id === req.params.id);
     if (idx === -1) {
@@ -1660,14 +2648,25 @@ export function createApiApp(options?: { enableBackgroundScheduler?: boolean }) 
     }
 
     const book = db.books[idx];
-    const hasActiveLoan = db.loans.some(
-      (l) => l.bookId === book.id && l.status !== 'returned'
+    const hasOpenLoan = db.loans.some(
+      (l) =>
+        l.bookId === book.id &&
+        (l.status === 'pending_approval' || l.status === 'active' || l.status === 'overdue')
     );
-    if (hasActiveLoan) {
+    if (hasOpenLoan) {
       res.status(400).json({
-        error: 'Buku tidak dapat dihapus karena masih memiliki peminjaman aktif.',
+        error: 'Buku tidak dapat dihapus karena masih memiliki peminjaman aktif atau pengajuan menunggu ACC.',
       });
       return;
+    }
+
+    const pdfPath = resolveBookPdfPath(book.id);
+    if (pdfPath && fs.existsSync(pdfPath)) {
+      try {
+        fs.unlinkSync(pdfPath);
+      } catch {
+        // Ignore cleanup failure
+      }
     }
 
     db.books.splice(idx, 1);
@@ -1851,12 +2850,14 @@ export function createApiApp(options?: { enableBackgroundScheduler?: boolean }) 
     }
 
     const member = db.members[idx];
-    const hasActiveLoan = db.loans.some(
-      (l) => l.memberId === member.id && l.status !== 'returned'
+    const hasOpenLoan = db.loans.some(
+      (l) =>
+        l.memberId === member.id &&
+        (l.status === 'pending_approval' || l.status === 'active' || l.status === 'overdue')
     );
-    if (hasActiveLoan) {
+    if (hasOpenLoan) {
       res.status(400).json({
-        error: 'Anggota tidak dapat dihapus karena masih memiliki peminjaman aktif atau tertunggak.',
+        error: 'Anggota tidak dapat dihapus karena masih memiliki peminjaman aktif, tertunggak, atau menunggu ACC.',
       });
       return;
     }
@@ -2017,25 +3018,28 @@ export function createApiApp(options?: { enableBackgroundScheduler?: boolean }) 
       return;
     }
 
-    const memberActiveLoans = db.loans.filter(
-      (l) => l.memberId === member.id && l.status !== 'returned'
+    const memberOpenLoans = db.loans.filter(
+      (l) =>
+        l.memberId === member.id &&
+        (l.status === 'pending_approval' || l.status === 'active' || l.status === 'overdue')
     );
-    if (memberActiveLoans.length >= MAX_ACTIVE_LOANS_PER_MEMBER) {
+    if (memberOpenLoans.length >= MAX_ACTIVE_LOANS_PER_MEMBER) {
       res.status(400).json({
-        error: `Batas maksimal ${MAX_ACTIVE_LOANS_PER_MEMBER} buku aktif per anggota telah tercapai.`,
+        error: `Batas maksimal ${MAX_ACTIVE_LOANS_PER_MEMBER} buku aktif atau pengajuan per anggota telah tercapai.`,
       });
       return;
     }
 
-    if (memberActiveLoans.some((l) => l.bookId === book.id)) {
-      res.status(400).json({ error: 'Anggota sedang meminjam judul buku yang sama.' });
+    if (memberOpenLoans.some((l) => l.bookId === book.id)) {
+      res.status(400).json({ error: 'Anda sudah meminjam atau sedang mengajukan judul buku yang sama.' });
       return;
     }
 
-    const validDays = durationDays === 14 ? 14 : 7;
+    const validDays: 7 | 14 = durationDays === 14 ? 14 : 7;
     const now = new Date();
     const due = new Date(now);
     due.setDate(now.getDate() + validDays);
+    const isAdminDirect = req.session!.role === 'admin';
 
     const loanNum = String(db.loans.length + 1).padStart(3, '0');
     const newLoan: Loan = {
@@ -2051,17 +3055,91 @@ export function createApiApp(options?: { enableBackgroundScheduler?: boolean }) 
       borrowedAt: now.toISOString(),
       dueAt: due.toISOString(),
       returnedAt: null,
+      requestedDurationDays: validDays,
+      approvedAt: isAdminDirect ? now.toISOString() : null,
+      approvedBy: isAdminDirect ? req.session!.name : null,
+      rejectedAt: null,
+      rejectedBy: null,
+      rejectionReason: null,
       extendedCount: 0,
       fineAmount: 0,
       finePaid: false,
-      status: 'active',
+      status: isAdminDirect ? 'active' : 'pending_approval',
     };
 
-    // Fulfill any ready/waiting reservation for this member & book
+    if (isAdminDirect) {
+      // Fulfill any ready/waiting reservation for this member & book
+      const matchingReservation = db.reservations.find(
+        (r) =>
+          r.bookId === book.id &&
+          r.memberId === member.id &&
+          (r.status === 'ready' || r.status === 'waiting')
+      );
+      if (matchingReservation) {
+        matchingReservation.status = 'fulfilled';
+      }
+      book.borrowCount += 1;
+    }
+
+    db.loans.unshift(newLoan);
+    reconcileLoansAndBooks(db);
+
+    const activity = recordActivity(
+      'loan:created',
+      isAdminDirect ? `${req.session!.name} (untuk ${member.name})` : member.name,
+      req.session!.role,
+      isAdminDirect
+        ? `Peminjaman baru (ACC langsung): ${book.title}`
+        : `Pengajuan pinjam (menunggu ACC petugas): ${book.title}`,
+      `Kode ${newLoan.loanCode} · Durasi ${validDays} hari`
+    );
+    const sync = emitFullSync('loan:created', activity);
+    res.status(201).json({ loan: newLoan, sync });
+  });
+
+  app.post('/api/loans/:id/approve', requireAuth, requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+    const loan = db.loans.find((l) => l.id === req.params.id);
+    if (!loan) {
+      res.status(404).json({ error: 'Transaksi peminjaman tidak ditemukan.' });
+      return;
+    }
+    if (loan.status !== 'pending_approval') {
+      res.status(400).json({ error: 'Hanya pengajuan berstatus menunggu ACC yang dapat disetujui.' });
+      return;
+    }
+
+    const book = db.books.find((b) => b.id === loan.bookId);
+    if (!book) {
+      res.status(404).json({ error: 'Koleksi buku tidak ditemukan.' });
+      return;
+    }
+
+    reconcileLoansAndBooks(db);
+    if (book.availableCopies <= 0) {
+      res.status(400).json({
+        error: 'Stok salinan buku sedang habis. Pengajuan tidak dapat di-ACC saat ini.',
+      });
+      return;
+    }
+
+    const validDays = loan.requestedDurationDays === 14 ? 14 : 7;
+    const now = new Date();
+    const due = new Date(now);
+    due.setDate(now.getDate() + validDays);
+
+    loan.status = 'active';
+    loan.borrowedAt = now.toISOString();
+    loan.dueAt = due.toISOString();
+    loan.approvedAt = now.toISOString();
+    loan.approvedBy = req.session!.name;
+    loan.rejectedAt = null;
+    loan.rejectedBy = null;
+    loan.rejectionReason = null;
+
     const matchingReservation = db.reservations.find(
       (r) =>
         r.bookId === book.id &&
-        r.memberId === member.id &&
+        r.memberId === loan.memberId &&
         (r.status === 'ready' || r.status === 'waiting')
     );
     if (matchingReservation) {
@@ -2069,18 +3147,48 @@ export function createApiApp(options?: { enableBackgroundScheduler?: boolean }) 
     }
 
     book.borrowCount += 1;
-    db.loans.unshift(newLoan);
     reconcileLoansAndBooks(db);
 
     const activity = recordActivity(
-      'loan:created',
-      req.session!.role === 'admin' ? `${req.session!.name} (untuk ${member.name})` : member.name,
-      req.session!.role,
-      `Peminjaman baru: ${book.title}`,
-      `Kode ${newLoan.loanCode} · Durasi ${validDays} hari`
+      'loan:approved',
+      req.session!.name,
+      'admin',
+      `ACC peminjaman (${loan.memberName}): ${loan.bookTitle}`,
+      `Kode ${loan.loanCode} · Akses virtual dibuka (${validDays} hari)`
     );
-    const sync = emitFullSync('loan:created', activity);
-    res.status(201).json({ loan: newLoan, sync });
+    const sync = emitFullSync('loan:approved', activity);
+    res.json({ loan, sync });
+  });
+
+  app.post('/api/loans/:id/reject', requireAuth, requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+    const loan = db.loans.find((l) => l.id === req.params.id);
+    if (!loan) {
+      res.status(404).json({ error: 'Transaksi peminjaman tidak ditemukan.' });
+      return;
+    }
+    if (loan.status !== 'pending_approval') {
+      res.status(400).json({ error: 'Hanya pengajuan berstatus menunggu ACC yang dapat ditolak.' });
+      return;
+    }
+
+    const reason =
+      sanitizeText(req.body?.reason, 200) ||
+      'Pengajuan peminjaman ditolak oleh petugas pustaka.';
+    loan.status = 'rejected';
+    loan.rejectedAt = new Date().toISOString();
+    loan.rejectedBy = req.session!.name;
+    loan.rejectionReason = reason;
+    reconcileLoansAndBooks(db);
+
+    const activity = recordActivity(
+      'loan:rejected',
+      req.session!.name,
+      'admin',
+      `Menolak pengajuan pinjam (${loan.memberName}): ${loan.bookTitle}`,
+      `${loan.loanCode} · ${reason}`
+    );
+    const sync = emitFullSync('loan:rejected', activity);
+    res.json({ loan, sync });
   });
 
   app.post('/api/loans/:id/return', requireAuth, (req: AuthenticatedRequest, res: Response) => {
@@ -2092,6 +3200,11 @@ export function createApiApp(options?: { enableBackgroundScheduler?: boolean }) 
 
     if (req.session!.role !== 'admin' && loan.memberId !== req.session!.userId) {
       res.status(403).json({ error: 'Anda tidak memiliki izin untuk memproses pinjaman ini.' });
+      return;
+    }
+
+    if (loan.status === 'pending_approval' || loan.status === 'rejected') {
+      res.status(400).json({ error: 'Peminjaman belum disetujui petugas sehingga belum dapat dikembalikan.' });
       return;
     }
 
@@ -2150,6 +3263,10 @@ export function createApiApp(options?: { enableBackgroundScheduler?: boolean }) 
     }
 
     reconcileLoansAndBooks(db);
+    if (loan.status === 'pending_approval' || loan.status === 'rejected') {
+      res.status(400).json({ error: 'Peminjaman belum disetujui (ACC) oleh petugas.' });
+      return;
+    }
     if (loan.status === 'returned') {
       res.status(400).json({ error: 'Buku sudah dikembalikan.' });
       return;
@@ -2444,6 +3561,29 @@ export function createApiApp(options?: { enableBackgroundScheduler?: boolean }) 
       }
     }, 60000);
   }
+
+  app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
+    if (!req.path.startsWith('/api')) {
+      next(err);
+      return;
+    }
+    const errObj = err as { type?: string; status?: number; message?: string };
+    if (errObj?.type === 'entity.too.large' || errObj?.status === 413) {
+      res.status(413).json({
+        error: 'Ukuran berkas yang dikirim terlalu besar untuk diproses server (maksimal 12 MB).',
+      });
+      return;
+    }
+    if (errObj?.type === 'entity.parse.failed' || errObj?.status === 400) {
+      res.status(400).json({
+        error: 'Format permintaan tidak valid.',
+      });
+      return;
+    }
+    res.status(500).json({
+      error: 'Terjadi kesalahan internal pada server.',
+    });
+  });
 
   return app;
 }

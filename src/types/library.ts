@@ -34,10 +34,22 @@ export interface Book {
   synopsis: string;
   sampleExcerpt?: string;
   barcodeCode?: string;
+  hasPdf?: boolean;
+  pdfFileName?: string;
+  pdfFileSize?: number;
+  pdfUpdatedAt?: string;
   borrowCount: number;
   ratingAvg?: number;
   ratingCount?: number;
   createdAt: string;
+}
+
+export interface HeroSlide {
+  id: string;
+  imageUrl: string;
+  caption: string;
+  alt: string;
+  updatedAt: string;
 }
 
 export interface Member {
@@ -51,7 +63,7 @@ export interface Member {
   joinedAt: string;
 }
 
-export type LoanStatus = 'active' | 'overdue' | 'returned';
+export type LoanStatus = 'pending_approval' | 'active' | 'overdue' | 'returned' | 'rejected';
 
 export type FinePaymentMethod = 'bank_transfer' | 'qris';
 export type FinePaymentStatus = 'unpaid' | 'pending_verification' | 'verified' | 'rejected';
@@ -83,6 +95,12 @@ export interface Loan {
   borrowedAt: string;
   dueAt: string;
   returnedAt: string | null;
+  requestedDurationDays?: 7 | 14;
+  approvedAt?: string | null;
+  approvedBy?: string | null;
+  rejectedAt?: string | null;
+  rejectedBy?: string | null;
+  rejectionReason?: string | null;
   extendedCount: number;
   fineAmount: number;
   finePaid?: boolean;
@@ -119,6 +137,8 @@ export interface BookReview {
 
 export type ActivityType =
   | 'loan:created'
+  | 'loan:approved'
+  | 'loan:rejected'
   | 'loan:returned'
   | 'loan:extended'
   | 'fine:submitted'
@@ -126,7 +146,9 @@ export type ActivityType =
   | 'fine:rejected'
   | 'book:created'
   | 'book:updated'
+  | 'book:pdf-updated'
   | 'book:deleted'
+  | 'gallery:updated'
   | 'member:created'
   | 'member:updated'
   | 'member:deleted'
@@ -261,4 +283,5 @@ export interface LibraryBootstrapPayload {
   reportSchedule: ReportSchedule;
   stats: LibraryStatistics;
   connectedClients: number;
+  heroSlides?: HeroSlide[];
 }

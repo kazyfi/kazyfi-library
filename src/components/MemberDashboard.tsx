@@ -6,16 +6,20 @@ import {
   BookOpen,
   Calendar,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   Clock,
+  FileText,
   Headphones,
   History,
-  Library,
   Lock,
   LogIn,
   Mail,
   MapPin,
   MessageSquare,
+  Pause,
   Phone,
+  Play,
   QrCode,
   Radio,
   Receipt,
@@ -31,6 +35,7 @@ import {
   type Book,
   type BookCategory,
   type BookReview,
+  type HeroSlide,
   type Loan,
   type Member,
   type Reservation,
@@ -39,6 +44,7 @@ import { formatDateId, formatRupiah, getDueCountdownText } from '../utils/format
 import { BookCover } from './BookCover';
 import { FinePaymentModal, type SubmitFineProofPayload } from './FinePaymentModal';
 import { HoverPop } from './HoverPop';
+import { VirtualBookReaderModal } from './VirtualBookReaderModal';
 
 export type MemberTab =
   | 'home'
@@ -51,7 +57,9 @@ export type MemberTab =
 interface MemberDashboardProps {
   activeTab: MemberTab;
   currentMember: Member | null;
+  authToken: string;
   books: Book[];
+  heroSlides: HeroSlide[];
   loans: Loan[];
   reservations: Reservation[];
   reviews: BookReview[];
@@ -77,10 +85,52 @@ const CATEGORIES: Array<'Semua' | 'Tersimpan' | BookCategory> = [
 const HERO_IMAGE_URL = '/src/assets/images/hero_kazyfi_library_hall_1795706793499.jpg';
 const READING_ROOM_IMAGE_URL = '/src/assets/images/reading_room_digital_1795706794486.jpg';
 
+const DEFAULT_HERO_SLIDES: HeroSlide[] = [
+  {
+    id: 'sl-001',
+    imageUrl: HERO_IMAGE_URL,
+    alt: 'Atrium utama perpustakaan digital modern Kazyfi Library',
+    caption: 'Atrium Utama Kazyfi Library',
+    updatedAt: '',
+  },
+  {
+    id: 'sl-002',
+    imageUrl: '/src/assets/images/hero_indonesian_literature_archive_1797425233485.jpg',
+    alt: 'Rak koleksi sastra Indonesia dan arsip pustaka dengan pencahayaan alami',
+    caption: 'Galeri Sastra & Arsip Nusantara',
+    updatedAt: '',
+  },
+  {
+    id: 'sl-003',
+    imageUrl: '/src/assets/images/hero_digital_study_commons_1797425233433.jpg',
+    alt: 'Ruang studi bersama dan fasilitas literasi digital kampus',
+    caption: 'Ruang Studi & Kolaborasi Digital',
+    updatedAt: '',
+  },
+  {
+    id: 'sl-004',
+    imageUrl: READING_ROOM_IMAGE_URL,
+    alt: 'Ruang Baca Virtual dengan fasilitas naskah digital dan audio',
+    caption: 'Ruang Baca Virtual Interaktif',
+    updatedAt: '',
+  },
+  {
+    id: 'sl-005',
+    imageUrl: '/src/assets/images/hero_quiet_reading_alcove_1797425234638.jpg',
+    alt: 'Sudut baca tenang dengan pencahayaan pagi dan pemandangan taman',
+    caption: 'Sudut Baca & Riset Mandiri',
+    updatedAt: '',
+  },
+];
+
+const HERO_SLIDE_INTERVAL_MS = 5000;
+
 export function MemberDashboard({
   activeTab,
   currentMember,
+  authToken,
   books,
+  heroSlides,
   loans,
   reservations,
   reviews,
@@ -98,6 +148,16 @@ export function MemberDashboard({
 }: MemberDashboardProps) {
   const [heroSearchQuery, setHeroSearchQuery] = useState('');
   const [heroCategory, setHeroCategory] = useState<'Semua' | BookCategory>('Semua');
+  const [heroSlideIndex, setHeroSlideIndex] = useState(0);
+  const [heroSlidePaused, setHeroSlidePaused] = useState(false);
+  const [heroSearchFocused, setHeroSearchFocused] = useState(false);
+
+  const activeHeroSlides = useMemo(
+    () => (heroSlides.length > 0 ? heroSlides : DEFAULT_HERO_SLIDES),
+    [heroSlides]
+  );
+  const safeHeroSlideIndex =
+    activeHeroSlides.length > 0 ? heroSlideIndex % activeHeroSlides.length : 0;
 
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedCategory, setSelectedCategory] =
@@ -115,6 +175,7 @@ export function MemberDashboard({
   const [reviewComment, setReviewComment] = useState('');
   const [reviewBusy, setReviewBusy] = useState(false);
   const [fineModalLoanId, setFineModalLoanId] = useState<string | null>(null);
+  const [virtualReaderLoanId, setVirtualReaderLoanId] = useState<string | null>(null);
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -133,6 +194,21 @@ export function MemberDashboard({
     [loans, fineModalLoanId]
   );
 
+  const liveVirtualLoan = useMemo(
+    () =>
+      loans.find(
+        (l) =>
+          l.id === virtualReaderLoanId &&
+          (l.status === 'active' || l.status === 'overdue')
+      ) ?? null,
+    [loans, virtualReaderLoanId]
+  );
+
+  const liveVirtualBook = useMemo(
+    () => (liveVirtualLoan ? books.find((b) => b.id === liveVirtualLoan.bookId) ?? null : null),
+    [books, liveVirtualLoan]
+  );
+
   // Keyboard shortcut '/' to jump to search input in Catalog
   useEffect(() => {
     function handleKeyDown(e: KeyboardEvent) {
@@ -149,6 +225,22 @@ export function MemberDashboard({
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [activeTab]);
+
+  // Auto-advance Beranda hero image slider every 5 seconds
+  useEffect(() => {
+    if (
+      activeTab !== 'home' ||
+      heroSlidePaused ||
+      heroSearchFocused ||
+      activeHeroSlides.length <= 1
+    ) {
+      return;
+    }
+    const timer = window.setInterval(() => {
+      setHeroSlideIndex((prev) => (prev + 1) % activeHeroSlides.length);
+    }, HERO_SLIDE_INTERVAL_MS);
+    return () => window.clearInterval(timer);
+  }, [activeTab, heroSlidePaused, heroSearchFocused, heroSlideIndex, activeHeroSlides.length]);
 
   // Stop Web Speech synthesis on modal/tab change or unmount
   useEffect(() => {
@@ -179,7 +271,28 @@ export function MemberDashboard({
   );
 
   const activeLoans = useMemo(
-    () => memberLoans.filter((l) => l.status !== 'returned'),
+    () =>
+      memberLoans.filter(
+        (l) =>
+          l.status === 'pending_approval' ||
+          l.status === 'active' ||
+          l.status === 'overdue'
+      ),
+    [memberLoans]
+  );
+
+  const approvedActiveLoans = useMemo(
+    () => memberLoans.filter((l) => l.status === 'active' || l.status === 'overdue'),
+    [memberLoans]
+  );
+
+  const pendingApprovalLoans = useMemo(
+    () => memberLoans.filter((l) => l.status === 'pending_approval'),
+    [memberLoans]
+  );
+
+  const rejectedLoans = useMemo(
+    () => memberLoans.filter((l) => l.status === 'rejected'),
     [memberLoans]
   );
 
@@ -405,6 +518,15 @@ export function MemberDashboard({
       memberName={currentMember?.name ?? 'Anggota'}
       onClose={() => setFineModalLoanId(null)}
       onSubmit={onSubmitFineProof}
+    />
+  );
+
+  const virtualReaderModalNode = (
+    <VirtualBookReaderModal
+      book={liveVirtualBook}
+      loan={liveVirtualLoan}
+      authToken={authToken}
+      onClose={() => setVirtualReaderLoanId(null)}
     />
   );
 
@@ -773,49 +895,80 @@ export function MemberDashboard({
                 </button>
               </>
             ) : currentMember.status !== 'active' ? (
-              <span className="text-xs font-medium text-red-600 dark:text-red-400">
-                Status keanggotaan Anda sedang ditangguhkan
-              </span>
-            ) : activeLoans.some((l) => l.bookId === selectedBook.id) ? (
-              <span className="text-xs font-medium text-[#1A2B5E] dark:text-indigo-400">
-                Anda sedang meminjam buku ini
-              </span>
-            ) : memberReservations.some((r) => r.bookId === selectedBook.id) ? (
-              <span className="text-xs font-medium text-amber-700 dark:text-amber-400">
-                Anda sudah masuk antrean reservasi
-              </span>
-            ) : selectedBook.availableCopies <= 0 ? (
-              <button
-                type="button"
-                disabled={busyAction === selectedBook.id}
-                onClick={handleConfirmReserve}
-                className="px-4 py-2 text-sm font-semibold text-white bg-amber-600 hover:bg-amber-700 rounded-lg disabled:opacity-50 cursor-pointer whitespace-nowrap shrink-0"
-              >
-                {busyAction === selectedBook.id
-                  ? 'Memproses...'
-                  : 'Masuk Antrean Reservasi'}
-              </button>
-            ) : activeLoans.length >= 3 ? (
-              <span className="text-xs font-medium text-amber-700 dark:text-amber-400">
-                Kuota maksimal 3 buku aktif tercapai
-              </span>
-            ) : (
-              <button
-                type="button"
-                disabled={busyAction === selectedBook.id}
-                onClick={handleConfirmBorrow}
-                className="px-4 py-2 text-sm font-semibold text-white bg-[#1A2B5E] hover:bg-[#132047] dark:bg-indigo-600 dark:hover:bg-indigo-500 rounded-lg disabled:opacity-50 cursor-pointer whitespace-nowrap shrink-0"
-              >
-                {busyAction === selectedBook.id
-                  ? 'Memproses...'
-                  : 'Konfirmasi Pinjam Buku'}
-              </button>
-            )}
+                <span className="text-xs font-medium text-red-600 dark:text-red-400">
+                  Status keanggotaan Anda sedang ditangguhkan
+                </span>
+              ) : (() => {
+                const existingLoan = activeLoans.find((l) => l.bookId === selectedBook.id);
+                if (existingLoan) {
+                  if (existingLoan.status === 'pending_approval') {
+                    return (
+                      <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-amber-700 dark:text-amber-300">
+                        <Clock className="w-3.5 h-3.5" />
+                        Menunggu ACC Petugas (Akses Virtual Terkunci)
+                      </span>
+                    );
+                  }
+                  return (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedBookId(null);
+                        setVirtualReaderLoanId(existingLoan.id);
+                      }}
+                      className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded-lg cursor-pointer whitespace-nowrap shrink-0"
+                    >
+                      <FileText className="w-4 h-4" />
+                      <span>Buka Buku Virtual{selectedBook.hasPdf ? ' (PDF)' : ''}</span>
+                    </button>
+                  );
+                }
+                if (memberReservations.some((r) => r.bookId === selectedBook.id)) {
+                  return (
+                    <span className="text-xs font-medium text-amber-700 dark:text-amber-400">
+                      Anda sudah masuk antrean reservasi
+                    </span>
+                  );
+                }
+                if (selectedBook.availableCopies <= 0) {
+                  return (
+                    <button
+                      type="button"
+                      disabled={busyAction === selectedBook.id}
+                      onClick={handleConfirmReserve}
+                      className="px-4 py-2 text-sm font-semibold text-white bg-amber-600 hover:bg-amber-700 rounded-lg disabled:opacity-50 cursor-pointer whitespace-nowrap shrink-0"
+                    >
+                      {busyAction === selectedBook.id
+                        ? 'Memproses...'
+                        : 'Masuk Antrean Reservasi'}
+                    </button>
+                  );
+                }
+                if (activeLoans.length >= 3) {
+                  return (
+                    <span className="text-xs font-medium text-amber-700 dark:text-amber-400">
+                      Kuota maksimal 3 buku aktif tercapai
+                    </span>
+                  );
+                }
+                return (
+                  <button
+                    type="button"
+                    disabled={busyAction === selectedBook.id}
+                    onClick={handleConfirmBorrow}
+                    className="px-4 py-2 text-sm font-semibold text-white bg-[#1A2B5E] hover:bg-[#132047] dark:bg-indigo-600 dark:hover:bg-indigo-500 rounded-lg disabled:opacity-50 cursor-pointer whitespace-nowrap shrink-0"
+                  >
+                    {busyAction === selectedBook.id
+                      ? 'Mengajukan...'
+                      : 'Ajukan Pinjam (Perlu ACC Petugas)'}
+                  </button>
+                );
+              })()}
+            </div>
           </div>
         </div>
       </div>
-    </div>
-  ) : null;
+    ) : null;
 
   // =========================================================================
   // TAB 0: PORTAL BERANDA (Academic Digital Library Portal — pustaka.ut.ac.id/lib style)
@@ -879,17 +1032,36 @@ export function MemberDashboard({
 
     return (
       <div className="space-y-10">
-        {/* Institutional Hero with Integrated OneSearch */}
-        <section className="relative rounded-2xl overflow-hidden border border-slate-200/90 dark:border-slate-800 bg-[#0E1836] text-white">
-          <img
-            src={HERO_IMAGE_URL}
-            alt="Atrium perpustakaan digital modern Kazyfi Library"
-            referrerPolicy="no-referrer"
-            className="absolute inset-0 w-full h-full object-cover opacity-35"
-          />
-          <div className="absolute inset-0 bg-gradient-to-r from-[#0A132D]/95 via-[#13224E]/88 to-[#0E1836]/80" />
+        {/* Institutional Hero with 5-Second Auto-Sliding Gallery & Integrated OneSearch */}
+        <section
+          aria-roledescription="carousel"
+          aria-label="Galeri Beranda Kazyfi Library"
+          className="relative rounded-2xl overflow-hidden border border-slate-200/90 dark:border-slate-800 bg-[#0E1836] text-white min-h-[430px] sm:min-h-[460px] flex flex-col justify-between"
+        >
+          {/* Auto-Sliding Background Image Layers */}
+          <div className="absolute inset-0 overflow-hidden bg-[#0E1836]">
+            {activeHeroSlides.map((slide, idx) => {
+              const isActive = idx === safeHeroSlideIndex;
+              return (
+                <img
+                  key={slide.id}
+                  src={slide.imageUrl}
+                  alt={slide.alt}
+                  referrerPolicy="no-referrer"
+                  aria-hidden={!isActive}
+                  className={`absolute inset-0 w-full h-full object-cover transition-[opacity,transform] duration-700 ease-out ${
+                    isActive
+                      ? 'opacity-80 scale-100'
+                      : 'opacity-0 scale-[1.03] pointer-events-none'
+                  }`}
+                />
+              );
+            })}
+            <div className="absolute inset-0 bg-gradient-to-r from-[#0A132D]/95 via-[#0E1836]/78 to-[#0A132D]/35" />
+            <div className="absolute inset-0 bg-gradient-to-t from-[#081026]/85 via-transparent to-[#081026]/35" />
+          </div>
 
-          <div className="relative z-10 px-6 py-10 sm:px-10 sm:py-14 max-w-4xl space-y-6">
+          <div className="relative z-10 px-6 pt-10 pb-6 sm:px-10 sm:pt-12 sm:pb-8 max-w-4xl space-y-6">
             <div className="text-xs font-mono tracking-wider text-amber-300/95">
               PORTAL PERPUSTAKAAN DIGITAL · KAZYFI LIBRARY
             </div>
@@ -898,7 +1070,7 @@ export function MemberDashboard({
               Pencarian Terpadu, Katalog OPAC, dan Ruang Baca Virtual dalam Satu Portal
             </h1>
 
-            <p className="text-sm sm:text-base text-indigo-100/85 max-w-2xl leading-relaxed">
+            <p className="text-sm sm:text-base text-indigo-100/90 max-w-2xl leading-relaxed">
               Telusuri koleksi pustaka lintas {BOOK_CATEGORIES.length} bidang ilmu, baca pratinjau bab secara daring, ajukan peminjaman mandiri, dan pantau transaksi sirkulasi secara real-time.
             </p>
 
@@ -927,6 +1099,8 @@ export function MemberDashboard({
                   type="text"
                   value={heroSearchQuery}
                   onChange={(e) => setHeroSearchQuery(e.target.value)}
+                  onFocus={() => setHeroSearchFocused(true)}
+                  onBlur={() => setHeroSearchFocused(false)}
                   placeholder="Ketik judul buku, nama pengarang, atau nomor ISBN..."
                   aria-label="Cari di OneSearch Kazyfi Library"
                   className="w-full pl-9 pr-3 py-2.5 text-sm bg-transparent text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none"
@@ -940,9 +1114,11 @@ export function MemberDashboard({
                 Cari Koleksi
               </button>
             </form>
+          </div>
 
-            {/* Operational Utility Ribbon */}
-            <div className="pt-2 flex flex-wrap items-center gap-x-4 gap-y-2 text-xs font-mono tabular-nums text-indigo-100/85">
+          {/* Operational Utility Ribbon + Slide Controls */}
+          <div className="relative z-10 px-6 pb-5 pt-3 sm:px-10 border-t border-white/15 bg-[#081026]/55 backdrop-blur-xs flex flex-wrap items-center justify-between gap-4">
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-xs font-mono tabular-nums text-indigo-100/90">
               <span>{books.length} Judul Terkurasi</span>
               <span aria-hidden="true" className="text-indigo-300/40">·</span>
               <span>
@@ -952,6 +1128,75 @@ export function MemberDashboard({
               <span>{BOOK_CATEGORIES.length} Bidang Ilmu</span>
               <span aria-hidden="true" className="text-indigo-300/40">·</span>
               <span>Sirkulasi Real-Time {sseConnected ? 'Aktif' : 'Sinkronisasi'}</span>
+            </div>
+
+            <div className="flex items-center gap-3 shrink-0">
+              <span className="hidden md:inline text-xs font-mono tabular-nums text-indigo-100/85">
+                {String(safeHeroSlideIndex + 1).padStart(2, '0')} /{' '}
+                {String(activeHeroSlides.length).padStart(2, '0')} ·{' '}
+                {activeHeroSlides[safeHeroSlideIndex]?.caption}
+              </span>
+
+              <div className="flex items-center gap-1.5" role="tablist" aria-label="Pilih slide galeri beranda">
+                {activeHeroSlides.map((slide, idx) => {
+                  const active = idx === safeHeroSlideIndex;
+                  return (
+                    <button
+                      key={slide.id}
+                      type="button"
+                      role="tab"
+                      aria-selected={active}
+                      aria-label={`Slide ${idx + 1}: ${slide.caption}`}
+                      onClick={() => setHeroSlideIndex(idx)}
+                      className={`h-1.5 rounded-sm transition-all cursor-pointer ${
+                        active
+                          ? 'w-7 bg-amber-300'
+                          : 'w-3.5 bg-white/35 hover:bg-white/65'
+                      }`}
+                    />
+                  );
+                })}
+              </div>
+
+              {activeHeroSlides.length > 1 && (
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setHeroSlideIndex(
+                        (prev) => (prev - 1 + activeHeroSlides.length) % activeHeroSlides.length
+                      )
+                    }
+                    aria-label="Slide sebelumnya"
+                    className="p-1.5 rounded-md border border-white/20 bg-white/10 hover:bg-white/20 text-white transition-colors cursor-pointer"
+                  >
+                    <ChevronLeft className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setHeroSlidePaused((p) => !p)}
+                    aria-label={heroSlidePaused ? 'Lanjutkan slide otomatis' : 'Jeda slide otomatis'}
+                    title={heroSlidePaused ? 'Lanjutkan slide otomatis' : 'Jeda slide otomatis'}
+                    className="p-1.5 rounded-md border border-white/20 bg-white/10 hover:bg-white/20 text-white transition-colors cursor-pointer"
+                  >
+                    {heroSlidePaused ? (
+                      <Play className="w-3.5 h-3.5" />
+                    ) : (
+                      <Pause className="w-3.5 h-3.5" />
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setHeroSlideIndex((prev) => (prev + 1) % activeHeroSlides.length)
+                    }
+                    aria-label="Slide berikutnya"
+                    className="p-1.5 rounded-md border border-white/20 bg-white/10 hover:bg-white/20 text-white transition-colors cursor-pointer"
+                  >
+                    <ChevronRight className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              )}
             </div>
           </div>
         </section>
@@ -1344,6 +1589,37 @@ export function MemberDashboard({
                       {activeRbvBook.author} · {activeRbvBook.publisher}, {activeRbvBook.year}
                     </p>
                     <div className="pt-2 flex flex-wrap items-center gap-2.5">
+                      {(() => {
+                        const approvedLoan = approvedActiveLoans.find(
+                          (l) => l.bookId === activeRbvBook.id
+                        );
+                        const pendingLoan = pendingApprovalLoans.find(
+                          (l) => l.bookId === activeRbvBook.id
+                        );
+                        if (approvedLoan) {
+                          return (
+                            <button
+                              type="button"
+                              onClick={() => setVirtualReaderLoanId(approvedLoan.id)}
+                              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
+                            >
+                              <FileText className="w-3.5 h-3.5" />
+                              <span>
+                                Buka Buku Virtual{activeRbvBook.hasPdf ? ' (PDF Penuh)' : ''}
+                              </span>
+                            </button>
+                          );
+                        }
+                        if (pendingLoan) {
+                          return (
+                            <span className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-amber-800 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 rounded-lg">
+                              <Clock className="w-3.5 h-3.5" />
+                              <span>Menunggu ACC Petugas untuk Akses Penuh</span>
+                            </span>
+                          );
+                        }
+                        return null;
+                      })()}
                       {typeof window !== 'undefined' && 'speechSynthesis' in window && (
                         <button
                           type="button"
@@ -1393,9 +1669,16 @@ export function MemberDashboard({
                   </div>
 
                   <div className="pt-5 border-t border-slate-200/80 dark:border-slate-800">
-                    <h3 className="text-xs font-mono tracking-wider uppercase text-[#1A2B5E] dark:text-indigo-400 mb-3">
-                      Naskah Cuplikan Bab Pembuka
-                    </h3>
+                    <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+                      <h3 className="text-xs font-mono tracking-wider uppercase text-[#1A2B5E] dark:text-indigo-400">
+                        Naskah Cuplikan Bab Pembuka
+                      </h3>
+                      {activeRbvBook.hasPdf && (
+                        <span className="text-[11px] font-mono text-emerald-700 dark:text-emerald-400">
+                          Tersedia Edisi PDF Lengkap (Khusus Peminjam Ter-ACC)
+                        </span>
+                      )}
+                    </div>
                     <div className="p-5 rounded-xl bg-[#F6F7FA] dark:bg-[#0B0F17] border border-slate-200/80 dark:border-slate-800">
                       <p className="text-[15px] text-slate-900 dark:text-slate-100 leading-[1.8]">
                         {activeRbvBook.sampleExcerpt || activeRbvBook.synopsis}
@@ -1414,6 +1697,7 @@ export function MemberDashboard({
 
         {bookDetailModalNode}
         {finePaymentModalNode}
+        {virtualReaderModalNode}
       </div>
     );
   }
@@ -1745,6 +2029,7 @@ export function MemberDashboard({
                     <div className="pt-3 flex items-center justify-between gap-2">
                       <span className="text-[11px] font-mono tabular-nums text-slate-400 dark:text-slate-500">
                         {book.year}
+                        {book.hasPdf ? ' · PDF' : ''}
                       </span>
                       <button
                         type="button"
@@ -1762,7 +2047,9 @@ export function MemberDashboard({
                         }`}
                       >
                         {alreadyBorrowed
-                          ? 'Sedang Dipinjam'
+                          ? activeLoans.find((l) => l.bookId === book.id)?.status === 'pending_approval'
+                            ? 'Menunggu ACC'
+                            : 'Akses Virtual'
                           : alreadyReserved
                           ? 'Dalam Antrean'
                           : outOfStock
@@ -1785,6 +2072,7 @@ export function MemberDashboard({
 
         {bookDetailModalNode}
         {finePaymentModalNode}
+        {virtualReaderModalNode}
       </div>
     );
   }
@@ -1996,10 +2284,25 @@ export function MemberDashboard({
           </div>
         )}
 
+        {pendingApprovalLoans.length > 0 && (
+          <div className="bg-indigo-50/80 dark:bg-indigo-950/35 border border-indigo-200/90 dark:border-indigo-800/80 rounded-xl p-4 flex items-start gap-3">
+            <Clock className="w-5 h-5 text-[#1A2B5E] dark:text-indigo-400 shrink-0 mt-0.5" />
+            <div>
+              <h3 className="text-sm font-semibold text-slate-950 dark:text-slate-50">
+                {pendingApprovalLoans.length} pengajuan peminjaman menunggu persetujuan (ACC) petugas
+              </h3>
+              <p className="text-xs text-slate-600 dark:text-slate-300 mt-1">
+                Setelah petugas menyetujui (ACC) pengajuan Anda, tombol <strong>Baca Virtual (PDF)</strong> akan otomatis aktif pada kartu pinjaman di bawah.
+              </p>
+            </div>
+          </div>
+        )}
+
         {/* Active Loans Grid */}
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           {activeLoans.map((loan) => {
             const book = books.find((b) => b.id === loan.bookId);
+            const isPendingAcc = loan.status === 'pending_approval';
             const isOverdue = loan.status === 'overdue';
             const hasUnpaidFine = loan.fineAmount > 0 && !loan.finePaid;
             const isPendingProof = loan.finePaymentStatus === 'pending_verification';
@@ -2015,19 +2318,29 @@ export function MemberDashboard({
                       <span className="text-[#1A2B5E] dark:text-indigo-300 font-semibold">
                         {loan.loanCode}
                       </span>
-                      <span className={isOverdue ? 'text-red-600 dark:text-red-400 font-semibold' : 'text-slate-500 dark:text-slate-400'}>
-                        {getDueCountdownText(loan.dueAt, loan.status)}
+                      <span
+                        className={
+                          isPendingAcc
+                            ? 'text-amber-700 dark:text-amber-300 font-semibold'
+                            : isOverdue
+                            ? 'text-red-600 dark:text-red-400 font-semibold'
+                            : 'text-emerald-700 dark:text-emerald-400 font-semibold'
+                        }
+                      >
+                        {isPendingAcc
+                          ? 'Menunggu ACC Petugas'
+                          : getDueCountdownText(loan.dueAt, loan.status)}
                       </span>
                     </div>
                     <div className="text-xs font-bold text-slate-950 dark:text-slate-50">
                       {loan.bookTitle}
                     </div>
                     <p className="text-[11px] text-slate-600 dark:text-slate-300 leading-relaxed">
-                      {hasUnpaidFine
+                      {isPendingAcc
+                        ? 'Menunggu konfirmasi petugas perpustakaan. Akses bacaan virtual terbuka segera setelah di-ACC.'
+                        : hasUnpaidFine
                         ? `Terdapat denda ${formatRupiah(loan.fineAmount)} (Rp 2.000/hari). Klik Bayar Denda untuk transfer rekening atau QRIS Kazyfi.`
-                        : loan.extendedCount === 0 && !isOverdue
-                        ? 'Pinjaman masih memenuhi syarat untuk diperpanjang +7 hari secara mandiri.'
-                        : 'Pinjaman sedang aktif. Kembalikan tepat waktu untuk menjaga skor ketepatan Anda.'}
+                        : 'Pinjaman telah disetujui petugas. Klik Baca Virtual untuk membuka dokumen buku digital.'}
                     </p>
                   </div>
                 }
@@ -2046,17 +2359,23 @@ export function MemberDashboard({
                       </span>
                       <span
                         className={`inline-flex items-center gap-1 font-medium ${
-                          isOverdue
+                          isPendingAcc
+                            ? 'text-amber-700 dark:text-amber-300'
+                            : isOverdue
                             ? 'text-red-600 dark:text-red-400'
-                            : 'text-[#1A2B5E] dark:text-indigo-400'
+                            : 'text-emerald-700 dark:text-emerald-400'
                         }`}
                       >
-                        {isOverdue ? (
+                        {isPendingAcc ? (
+                          <Clock className="w-3.5 h-3.5" />
+                        ) : isOverdue ? (
                           <AlertTriangle className="w-3.5 h-3.5" />
                         ) : (
-                          <Clock className="w-3.5 h-3.5" />
+                          <CheckCircle2 className="w-3.5 h-3.5" />
                         )}
-                        {getDueCountdownText(loan.dueAt, loan.status)}
+                        {isPendingAcc
+                          ? 'Menunggu ACC Petugas'
+                          : getDueCountdownText(loan.dueAt, loan.status)}
                       </span>
                     </div>
                     <h3 className="text-base font-bold text-slate-950 dark:text-slate-50 mt-1 truncate">
@@ -2068,10 +2387,21 @@ export function MemberDashboard({
                     <div className="flex flex-wrap items-center gap-3 mt-2 text-xs font-mono tabular-nums text-slate-600 dark:text-slate-300">
                       <span className="inline-flex items-center gap-1">
                         <Calendar className="w-3.5 h-3.5 text-slate-400" />
-                        Pinjam: {formatDateId(loan.borrowedAt)}
+                        {isPendingAcc
+                          ? `Diajukan: ${formatDateId(loan.borrowedAt)}`
+                          : `Pinjam: ${formatDateId(loan.borrowedAt)}`}
                       </span>
-                      <span>Tempo: {formatDateId(loan.dueAt)}</span>
+                      <span>
+                        {isPendingAcc
+                          ? `Durasi: ${loan.requestedDurationDays ?? 7} Hari`
+                          : `Tempo: ${formatDateId(loan.dueAt)}`}
+                      </span>
                     </div>
+                    {loan.approvedBy && !isPendingAcc && (
+                      <div className="text-[11px] text-emerald-700 dark:text-emerald-400 mt-1">
+                        Disetujui (ACC) oleh {loan.approvedBy}
+                      </div>
+                    )}
                     {hasUnpaidFine && (
                       <div className="mt-1.5 flex flex-wrap items-center gap-2">
                         <span className="text-xs font-mono tabular-nums font-semibold text-red-600 dark:text-red-400">
@@ -2092,48 +2422,69 @@ export function MemberDashboard({
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2 pt-3 mt-3 border-t border-slate-100 dark:border-slate-800">
-                    {!isOverdue && loan.extendedCount === 0 && (
+                    {isPendingAcc ? (
                       <button
                         type="button"
-                        disabled={busyAction === loan.id}
-                        onClick={async () => {
-                          setBusyAction(loan.id);
-                          try {
-                            await onExtendLoan(loan.id);
-                          } finally {
-                            setBusyAction(null);
-                          }
-                        }}
-                        className="px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 rounded-lg cursor-pointer whitespace-nowrap shrink-0"
+                        disabled
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-500 dark:text-slate-400 bg-slate-100 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 rounded-lg cursor-not-allowed whitespace-nowrap shrink-0"
                       >
-                        Perpanjang (+7 Hari)
+                        <Lock className="w-3.5 h-3.5" />
+                        <span>Akses Virtual (Menunggu ACC)</span>
                       </button>
+                    ) : (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => setVirtualReaderLoanId(loan.id)}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-[#1A2B5E] hover:bg-[#132047] dark:bg-indigo-600 dark:hover:bg-indigo-500 rounded-lg cursor-pointer whitespace-nowrap shrink-0"
+                        >
+                          <FileText className="w-3.5 h-3.5" />
+                          <span>Baca Virtual{book?.hasPdf ? ' (PDF)' : ''}</span>
+                        </button>
+                        {!isOverdue && loan.extendedCount === 0 && (
+                          <button
+                            type="button"
+                            disabled={busyAction === loan.id}
+                            onClick={async () => {
+                              setBusyAction(loan.id);
+                              try {
+                                await onExtendLoan(loan.id);
+                              } finally {
+                                setBusyAction(null);
+                              }
+                            }}
+                            className="px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 rounded-lg cursor-pointer whitespace-nowrap shrink-0"
+                          >
+                            +7 Hari
+                          </button>
+                        )}
+                        {hasUnpaidFine && (
+                          <button
+                            type="button"
+                            onClick={() => setFineModalLoanId(loan.id)}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-amber-900 dark:text-amber-200 bg-amber-50 dark:bg-amber-950/60 border border-amber-200 dark:border-amber-800 hover:bg-amber-100 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
+                          >
+                            <Receipt className="w-3.5 h-3.5" />
+                            <span>{isPendingProof ? 'Lihat Bukti' : 'Bayar Denda'}</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          disabled={busyAction === loan.id}
+                          onClick={async () => {
+                            setBusyAction(loan.id);
+                            try {
+                              await onReturnLoan(loan.id);
+                            } finally {
+                              setBusyAction(null);
+                            }
+                          }}
+                          className="px-3 py-1.5 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded-lg cursor-pointer whitespace-nowrap shrink-0"
+                        >
+                          Kembalikan
+                        </button>
+                      </>
                     )}
-                    {hasUnpaidFine && (
-                      <button
-                        type="button"
-                        onClick={() => setFineModalLoanId(loan.id)}
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-[#1A2B5E] hover:bg-[#132047] dark:bg-indigo-600 dark:hover:bg-indigo-500 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
-                      >
-                        <Receipt className="w-3.5 h-3.5" />
-                        <span>{isPendingProof ? 'Lihat Bukti' : 'Bayar Denda'}</span>
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      disabled={busyAction === loan.id}
-                      onClick={async () => {
-                        setBusyAction(loan.id);
-                        try {
-                          await onReturnLoan(loan.id);
-                        } finally {
-                          setBusyAction(null);
-                        }
-                      }}
-                      className="px-3 py-1.5 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded-lg cursor-pointer whitespace-nowrap shrink-0"
-                    >
-                      Kembalikan Buku
-                    </button>
                   </div>
                 </div>
                 </div>
@@ -2218,7 +2569,39 @@ export function MemberDashboard({
             </p>
           )}
         </div>
+
+        {rejectedLoans.length > 0 && (
+          <div className="bg-white dark:bg-[#111723] border border-slate-200/90 dark:border-slate-800 rounded-xl p-5">
+            <h2 className="text-base font-semibold text-slate-950 dark:text-slate-50 mb-3">
+              Pengajuan Ditolak Petugas ({rejectedLoans.length})
+            </h2>
+            <div className="divide-y divide-slate-100 dark:divide-slate-800">
+              {rejectedLoans.slice(0, 5).map((rj) => (
+                <div key={rj.id} className="py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div>
+                    <span className="font-mono text-slate-500 dark:text-slate-400 mr-2">
+                      {rj.loanCode}
+                    </span>
+                    <span className="font-semibold text-slate-900 dark:text-slate-100">
+                      {rj.bookTitle}
+                    </span>
+                    {rj.rejectionReason && (
+                      <span className="text-red-600 dark:text-red-400 ml-2">
+                        · Alasan: {rj.rejectionReason}
+                      </span>
+                    )}
+                  </div>
+                  <span className="font-mono text-slate-400 dark:text-slate-500">
+                    {formatDateId(rj.rejectedAt ?? rj.borrowedAt)}
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
         {finePaymentModalNode}
+        {virtualReaderModalNode}
       </div>
     );
   }
@@ -2241,11 +2624,20 @@ export function MemberDashboard({
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
           <div className="lg:col-span-7 space-y-6">
             <div className="bg-white dark:bg-[#111723] border border-slate-200/90 dark:border-slate-800 rounded-xl p-6 space-y-3">
-              <div className="flex items-center gap-2.5 text-[#1A2B5E] dark:text-indigo-400">
-                <Library className="w-5 h-5" />
-                <h2 className="text-base font-bold text-slate-950 dark:text-slate-50">
-                  Tentang Kazyfi Library
-                </h2>
+              <div className="flex items-center gap-3.5">
+                <img
+                  src="/assets/aistudio/kasyfi-library-logo_3d57f679.png"
+                  alt="Logo Kazyfi Library"
+                  className="w-14 h-14 rounded-xl object-contain p-1 bg-[#FAF7F0] border border-slate-200/90 dark:border-slate-700 shadow-xs shrink-0"
+                />
+                <div>
+                  <h2 className="text-base font-bold text-slate-950 dark:text-slate-50">
+                    Tentang Kazyfi Library
+                  </h2>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    Portal Perpustakaan Digital & Ruang Baca Virtual
+                  </p>
+                </div>
               </div>
               <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
                 Kazyfi Library merupakan perpustakaan digital terintegrasi yang dirancang untuk mempermudah akses referensi lintas {BOOK_CATEGORIES.length} bidang keilmuan. Sistem ini menggabungkan Katalog OPAC real-time, Ruang Baca Virtual (RBV) dengan pembaca audio inklusif, peminjaman dan antrean reservasi daring, serta verifikasi pembayaran denda elektronik melalui transfer rekening bank dan QRIS.
@@ -2512,7 +2904,17 @@ export function MemberDashboard({
                       {formatDateId(loan.returnedAt)}
                     </td>
                     <td className="py-3.5 px-4 text-xs font-medium">
-                      {loan.status === 'returned' ? (
+                      {loan.status === 'pending_approval' ? (
+                        <span className="inline-flex items-center gap-1 text-amber-700 dark:text-amber-300">
+                          <Clock className="w-3.5 h-3.5" />
+                          Menunggu ACC
+                        </span>
+                      ) : loan.status === 'rejected' ? (
+                        <span className="inline-flex items-center gap-1 text-red-600 dark:text-red-400">
+                          <X className="w-3.5 h-3.5" />
+                          Ditolak
+                        </span>
+                      ) : loan.status === 'returned' ? (
                         <span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-400">
                           <CheckCircle2 className="w-3.5 h-3.5" />
                           Dikembalikan
@@ -2525,7 +2927,7 @@ export function MemberDashboard({
                       ) : (
                         <span className="inline-flex items-center gap-1 text-[#1A2B5E] dark:text-indigo-400">
                           <Clock className="w-3.5 h-3.5" />
-                          Dipinjam
+                          Dipinjam (ACC)
                         </span>
                       )}
                     </td>
@@ -2594,6 +2996,7 @@ export function MemberDashboard({
         </div>
       </div>
       {finePaymentModalNode}
+      {virtualReaderModalNode}
     </div>
   );
 }

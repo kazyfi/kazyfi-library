@@ -6,7 +6,7 @@ import {
   Eye,
   FileSpreadsheet,
   History,
-  Library,
+  Images,
   Lock,
   LogIn,
   LogOut,
@@ -35,6 +35,7 @@ import type {
   AutomatedReport,
   Book,
   BookReview,
+  HeroSlide,
   LibraryBootstrapPayload,
   LibraryStatistics,
   Loan,
@@ -46,6 +47,8 @@ import type {
   SessionInfo,
   UserRole,
 } from './types/library';
+
+const BRAND_LOGO_URL = '/assets/aistudio/kasyfi-library-logo_3d57f679.png';
 
 interface ToastMessage {
   id: string;
@@ -87,6 +90,7 @@ export default function App() {
     nextRunAt: new Date().toISOString(),
   });
   const [stats, setStats] = useState<LibraryStatistics | null>(null);
+  const [heroSlides, setHeroSlides] = useState<HeroSlide[]>([]);
   const [connectedClients, setConnectedClients] = useState(1);
   const [sseConnected, setSseConnected] = useState(false);
 
@@ -124,6 +128,7 @@ export default function App() {
     setReports(data.reports ?? []);
     if (data.reportSchedule) setReportSchedule(data.reportSchedule);
     if (data.stats) setStats(data.stats);
+    if (data.heroSlides) setHeroSlides(data.heroSlides);
     setConnectedClients(data.connectedClients ?? 1);
   }, []);
 
@@ -244,12 +249,23 @@ export default function App() {
           ...(options.headers || {}),
         },
       });
-      const data = await res.json();
+      const rawText = await res.text();
+      let data: { error?: string; sync?: LibraryBootstrapPayload } = {};
+      if (rawText) {
+        try {
+          data = JSON.parse(rawText) as { error?: string; sync?: LibraryBootstrapPayload };
+        } catch {
+          if (!res.ok) {
+            throw new Error(`Permintaan gagal (HTTP ${res.status}). Silakan coba lagi.`);
+          }
+          throw new Error('Respons server tidak valid.');
+        }
+      }
       if (!res.ok) {
-        throw new Error(data.error || 'Terjadi kesalahan pada server.');
+        throw new Error(data.error || `Terjadi kesalahan pada server (HTTP ${res.status}).`);
       }
       if (data.sync) {
-        applySyncPayload(data.sync as LibraryBootstrapPayload);
+        applySyncPayload(data.sync);
       }
       return data as T;
     },
@@ -261,13 +277,14 @@ export default function App() {
     payload: Omit<Book, 'id' | 'availableCopies' | 'coverUrl' | 'borrowCount' | 'createdAt'> & {
       coverUrl?: string;
     }
-  ) {
+  ): Promise<Book> {
     try {
-      await apiCall('/api/books', {
+      const res = await apiCall<{ book: Book; sync?: LibraryBootstrapPayload }>('/api/books', {
         method: 'POST',
         body: JSON.stringify(payload),
       });
       pushToast('success', `Koleksi "${payload.title}" berhasil ditambahkan.`);
+      return res.book;
     } catch (err) {
       pushToast('error', err instanceof Error ? err.message : 'Gagal menambah buku.');
       throw err;
@@ -283,6 +300,111 @@ export default function App() {
       pushToast('success', 'Data koleksi berhasil diperbarui.');
     } catch (err) {
       pushToast('error', err instanceof Error ? err.message : 'Gagal memperbarui buku.');
+      throw err;
+    }
+  }
+
+  async function handleUploadBookPdf(bookId: string, file: File) {
+    try {
+      if (!session?.token) {
+        throw new Error('Sesi admin belum aktif.');
+      }
+      const res = await fetch(`/api/books/${bookId}/pdf`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/pdf',
+          'X-Pdf-Filename': encodeURIComponent(file.name),
+          Authorization: `Bearer ${session.token}`,
+        },
+        body: file,
+      });
+      const rawText = await res.text();
+      let data: { error?: string; sync?: LibraryBootstrapPayload } = {};
+      if (rawText) {
+        try {
+          data = JSON.parse(rawText) as { error?: string; sync?: LibraryBootstrapPayload };
+        } catch {
+          throw new Error(`Gagal mengunggah PDF (HTTP ${res.status}).`);
+        }
+      }
+      if (!res.ok) {
+        throw new Error(data.error || `Gagal mengunggah PDF (HTTP ${res.status}).`);
+      }
+      if (data.sync) {
+        applySyncPayload(data.sync);
+      }
+      pushToast('success', `Berkas PDF "${file.name}" berhasil ditambahkan ke koleksi.`);
+    } catch (err) {
+      pushToast('error', err instanceof Error ? err.message : 'Gagal mengunggah PDF koleksi.');
+      throw err;
+    }
+  }
+
+  async function handleDeleteBookPdf(bookId: string) {
+    try {
+      await apiCall(`/api/books/${bookId}/pdf`, { method: 'DELETE' });
+      pushToast('success', 'Berkas PDF koleksi berhasil dihapus.');
+    } catch (err) {
+      pushToast('error', err instanceof Error ? err.message : 'Gagal menghapus PDF koleksi.');
+      throw err;
+    }
+  }
+
+  async function handleUploadGalleryImage(file: File): Promise<string> {
+    if (!session?.token) {
+      throw new Error('Sesi admin belum aktif.');
+    }
+    const contentType =
+      file.type === 'image/png' || file.type === 'image/webp' || file.type === 'image/jpeg'
+        ? file.type
+        : file.name.toLowerCase().endsWith('.png')
+        ? 'image/png'
+        : file.name.toLowerCase().endsWith('.webp')
+        ? 'image/webp'
+        : 'image/jpeg';
+
+    const res = await fetch('/api/gallery/upload', {
+      method: 'POST',
+      headers: {
+        'Content-Type': contentType,
+        Authorization: `Bearer ${session.token}`,
+      },
+      body: file,
+    });
+    const rawText = await res.text();
+    let data: { error?: string; imageUrl?: string } = {};
+    if (rawText) {
+      try {
+        data = JSON.parse(rawText) as { error?: string; imageUrl?: string };
+      } catch {
+        throw new Error(`Gagal mengunggah foto galeri (HTTP ${res.status}).`);
+      }
+    }
+    if (!res.ok || !data.imageUrl) {
+      throw new Error(data.error || `Gagal mengunggah foto galeri (HTTP ${res.status}).`);
+    }
+    return data.imageUrl;
+  }
+
+  async function handleSaveGallerySlides(slides: HeroSlide[]) {
+    try {
+      await apiCall('/api/gallery', {
+        method: 'PUT',
+        body: JSON.stringify({ slides }),
+      });
+      pushToast('success', `Galeri Beranda diperbarui (${slides.length} slide aktif).`);
+    } catch (err) {
+      pushToast('error', err instanceof Error ? err.message : 'Gagal menyimpan galeri beranda.');
+      throw err;
+    }
+  }
+
+  async function handleResetGallerySlides() {
+    try {
+      await apiCall('/api/gallery/reset', { method: 'POST' });
+      pushToast('success', 'Galeri foto Beranda dipulihkan ke pengaturan bawaan.');
+    } catch (err) {
+      pushToast('error', err instanceof Error ? err.message : 'Gagal memulihkan galeri beranda.');
       throw err;
     }
   }
@@ -306,9 +428,36 @@ export default function App() {
         method: 'POST',
         body: JSON.stringify(payload),
       });
-      pushToast('success', 'Peminjaman buku berhasil dicatat.');
+      pushToast(
+        'success',
+        session?.role === 'admin'
+          ? 'Peminjaman buku berhasil dicatat dan langsung di-ACC.'
+          : 'Pengajuan pinjam terkirim. Menunggu ACC petugas untuk akses virtual.'
+      );
     } catch (err) {
       pushToast('error', err instanceof Error ? err.message : 'Gagal memproses peminjaman.');
+      throw err;
+    }
+  }
+
+  async function handleApproveLoan(loanId: string) {
+    try {
+      await apiCall(`/api/loans/${loanId}/approve`, { method: 'POST' });
+      pushToast('success', 'Peminjaman berhasil di-ACC. Akses virtual anggota telah aktif.');
+    } catch (err) {
+      pushToast('error', err instanceof Error ? err.message : 'Gagal menyetujui (ACC) peminjaman.');
+    }
+  }
+
+  async function handleRejectLoan(loanId: string, reason: string) {
+    try {
+      await apiCall(`/api/loans/${loanId}/reject`, {
+        method: 'POST',
+        body: JSON.stringify({ reason }),
+      });
+      pushToast('success', 'Pengajuan peminjaman ditolak.');
+    } catch (err) {
+      pushToast('error', err instanceof Error ? err.message : 'Gagal menolak pengajuan peminjaman.');
       throw err;
     }
   }
@@ -532,7 +681,11 @@ export default function App() {
 
   const activeLoanCount = authenticatedMember
     ? loans.filter(
-        (l) => l.memberId === authenticatedMember.id && l.status !== 'returned'
+        (l) =>
+          l.memberId === authenticatedMember.id &&
+          (l.status === 'pending_approval' ||
+            l.status === 'active' ||
+            l.status === 'overdue')
       ).length
     : 0;
 
@@ -582,6 +735,12 @@ export default function App() {
       label: 'Plugin Barcode Buku',
       hint: 'Buat dan cetak stiker barcode Code-128 & ISBN untuk pelabelan fisik koleksi.',
       icon: ScanBarcode,
+    },
+    {
+      id: 'gallery',
+      label: 'Galeri Beranda',
+      hint: 'Ubah, unggah, dan atur urutan foto slide otomatis 5 detik di halaman Beranda.',
+      icon: Images,
     },
     {
       id: 'reports',
@@ -684,9 +843,11 @@ export default function App() {
               {/* Brand Zone */}
               <div className="h-16 px-5 border-b border-slate-200/80 dark:border-slate-800/80 flex items-center justify-between">
                 <div className="flex items-center gap-3">
-                  <div className="w-8 h-8 rounded-lg bg-[#1A2B5E] dark:bg-indigo-600 text-white flex items-center justify-center shrink-0">
-                    <Library className="w-4 h-4" />
-                  </div>
+                  <img
+                    src={BRAND_LOGO_URL}
+                    alt="Logo Kazyfi Library"
+                    className="w-9 h-9 rounded-lg object-contain p-0.5 bg-[#FAF7F0] border border-slate-200/90 dark:border-slate-700 shrink-0"
+                  />
                   <span className="font-display text-[17px] font-bold tracking-[-0.02em] text-slate-950 dark:text-slate-50 whitespace-nowrap">
                     Kazyfi Library
                   </span>
@@ -856,6 +1017,7 @@ export default function App() {
               <AdminDashboard
                 activeTab={adminTab}
                 books={books}
+                heroSlides={heroSlides}
                 members={members}
                 loans={loans}
                 reservations={reservations}
@@ -868,8 +1030,15 @@ export default function App() {
                 authToken={session?.token ?? ''}
                 onCreateBook={handleCreateBook}
                 onUpdateBook={handleUpdateBook}
+                onUploadBookPdf={handleUploadBookPdf}
+                onDeleteBookPdf={handleDeleteBookPdf}
+                onUploadGalleryImage={handleUploadGalleryImage}
+                onSaveGallerySlides={handleSaveGallerySlides}
+                onResetGallerySlides={handleResetGallerySlides}
                 onDeleteBook={handleDeleteBook}
                 onCreateLoan={handleCreateLoan}
+                onApproveLoan={handleApproveLoan}
+                onRejectLoan={handleRejectLoan}
                 onReturnLoan={handleReturnLoan}
                 onExtendLoan={handleExtendLoan}
                 onPayFine={handlePayFine}
@@ -901,9 +1070,11 @@ export default function App() {
                 }}
                 className="flex items-center gap-3 shrink-0 cursor-pointer text-left"
               >
-                <div className="w-9 h-9 rounded-lg bg-[#1A2B5E] dark:bg-indigo-600 text-white flex items-center justify-center shrink-0">
-                  <Library className="w-4 h-4" />
-                </div>
+                <img
+                  src={BRAND_LOGO_URL}
+                  alt="Logo Kazyfi Library"
+                  className="w-10 h-10 rounded-lg object-contain p-0.5 bg-[#FAF7F0] border border-slate-200/90 dark:border-slate-700 shadow-xs shrink-0"
+                />
                 <div className="whitespace-nowrap">
                   <div className="font-display text-[17px] font-bold tracking-[-0.02em] text-slate-950 dark:text-slate-50 leading-tight">
                     Kazyfi Library
@@ -1353,7 +1524,9 @@ export default function App() {
             <MemberDashboard
               activeTab={memberTab}
               currentMember={authenticatedMember}
+              authToken={session?.token ?? ''}
               books={books}
+              heroSlides={heroSlides}
               loans={loans}
               reservations={reservations}
               reviews={reviews}
@@ -1377,10 +1550,12 @@ export default function App() {
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-8">
                 {/* Col 1: Brand & Mission */}
                 <div className="space-y-3">
-                  <div className="flex items-center gap-2.5">
-                    <div className="w-8 h-8 rounded-lg bg-white/15 text-white flex items-center justify-center shrink-0">
-                      <Library className="w-4 h-4" />
-                    </div>
+                  <div className="flex items-center gap-3">
+                    <img
+                      src={BRAND_LOGO_URL}
+                      alt="Logo Kazyfi Library"
+                      className="w-11 h-11 rounded-lg object-contain p-0.5 bg-[#FAF7F0] border border-white/20 shrink-0"
+                    />
                     <span className="font-display text-base font-bold text-white tracking-tight">
                       Kazyfi Library
                     </span>

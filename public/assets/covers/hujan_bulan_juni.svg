@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 480" width="360" height="480">
+  <defs>
+    <linearGradient id="bg-hbj" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#E7EEF5"/>
+      <stop offset="65%" stop-color="#CBD8E6"/>
+      <stop offset="100%" stop-color="#9BB1C7"/>
+    </linearGradient>
+  </defs>
+  <rect width="360" height="480" fill="url(#bg-hbj)"/>
+  <rect x="26" y="26" width="308" height="428" fill="none" stroke="#1E293B" stroke-width="1" opacity="0.25"/>
+  <path d="M180 265 L180 155 M180 215 L145 182 M180 192 L212 162 M180 175 L154 148" stroke="#334155" stroke-width="3" stroke-linecap="round"/>
+  <circle cx="145" cy="182" r="14" fill="#FFFFFF" opacity="0.65"/>
+  <circle cx="212" cy="162" r="16" fill="#FFFFFF" opacity="0.6"/>
+  <circle cx="154" cy="148" r="12" fill="#FFFFFF" opacity="0.7"/>
+  <circle cx="180" cy="146" r="18" fill="#FFFFFF" opacity="0.75"/>
+  <g stroke="#475569" stroke-width="1.2" stroke-linecap="round" opacity="0.55">
+    <line x1="115" y1="78" x2="115" y2="108"/>
+    <line x1="150" y1="62" x2="150" y2="96"/>
+    <line x1="208" y1="72" x2="208" y2="104"/>
+    <line x1="242" y1="88" x2="242" y2="118"/>
+  </g>
+  <text x="180" y="324" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="24" font-weight="700" letter-spacing="4" fill="#0F172A">HUJAN BULAN JUNI</text>
+  <line x1="112" y1="346" x2="248" y2="346" stroke="#334155" stroke-width="1.2" opacity="0.5"/>
+  <text x="180" y="376" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="13" font-weight="600" letter-spacing="2.5" fill="#1E293B">SAPARDI DJOKO DAMONO</text>
+  <text x="180" y="424" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="10" letter-spacing="2" fill="#475569">GRAMEDIA PUSTAKA UTAMA</text>
+</svg>

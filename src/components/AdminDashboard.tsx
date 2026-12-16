@@ -1,12 +1,17 @@
 import {
   AlertTriangle,
+  ArrowDown,
+  ArrowUp,
   ArrowUpRight,
   BookPlus,
   CalendarClock,
   CheckCircle2,
   Clock,
   Download,
+  FileCheck2,
   FileSpreadsheet,
+  FileText,
+  FileUp,
   ImagePlus,
   Pencil,
   Plus,
@@ -14,21 +19,26 @@ import {
   Radio,
   Receipt,
   RefreshCw,
+  RotateCcw,
+  Save,
   ScanBarcode,
   Search,
   Star,
   Trash2,
+  Upload,
   UserPlus,
   Users,
   X,
+  XCircle,
 } from 'lucide-react';
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   BOOK_CATEGORIES,
   type ActivityEvent,
   type AutomatedReport,
   type Book,
   type BookCategory,
+  type HeroSlide,
   type LibraryStatistics,
   type Loan,
   type Member,
@@ -48,6 +58,7 @@ import { BookBarcodePlugin } from './BookBarcodePlugin';
 import { BookCover } from './BookCover';
 import { CirculationChart } from './CirculationChart';
 import { HoverPop } from './HoverPop';
+import { VirtualBookReaderModal } from './VirtualBookReaderModal';
 
 export type AdminTab =
   | 'overview'
@@ -55,11 +66,13 @@ export type AdminTab =
   | 'circulation'
   | 'members'
   | 'barcodes'
+  | 'gallery'
   | 'reports';
 
 interface AdminDashboardProps {
   activeTab: AdminTab;
   books: Book[];
+  heroSlides: HeroSlide[];
   members: Member[];
   loans: Loan[];
   reservations: Reservation[];
@@ -74,10 +87,17 @@ interface AdminDashboardProps {
     payload: Omit<Book, 'id' | 'availableCopies' | 'coverUrl' | 'borrowCount' | 'createdAt'> & {
       coverUrl?: string;
     }
-  ) => Promise<void>;
+  ) => Promise<Book>;
   onUpdateBook: (id: string, payload: Partial<Book>) => Promise<void>;
   onDeleteBook: (id: string) => Promise<void>;
+  onUploadBookPdf: (bookId: string, file: File) => Promise<void>;
+  onDeleteBookPdf: (bookId: string) => Promise<void>;
+  onUploadGalleryImage: (file: File) => Promise<string>;
+  onSaveGallerySlides: (slides: HeroSlide[]) => Promise<void>;
+  onResetGallerySlides: () => Promise<void>;
   onCreateLoan: (payload: { bookId: string; memberId: string; durationDays: 7 | 14 }) => Promise<void>;
+  onApproveLoan: (loanId: string) => Promise<void>;
+  onRejectLoan: (loanId: string, reason: string) => Promise<void>;
   onReturnLoan: (loanId: string) => Promise<void>;
   onExtendLoan: (loanId: string) => Promise<void>;
   onPayFine: (loanId: string) => Promise<void>;
@@ -135,6 +155,29 @@ const COVER_PRESETS = [
   },
 ] as const;
 
+const GALLERY_PRESETS = [
+  {
+    label: 'Atrium Utama Kazyfi',
+    url: '/src/assets/images/hero_kazyfi_library_hall_1795706793499.jpg',
+  },
+  {
+    label: 'Galeri Sastra Nusantara',
+    url: '/src/assets/images/hero_indonesian_literature_archive_1797425233485.jpg',
+  },
+  {
+    label: 'Ruang Studi Digital',
+    url: '/src/assets/images/hero_digital_study_commons_1797425233433.jpg',
+  },
+  {
+    label: 'Ruang Baca Virtual',
+    url: '/src/assets/images/reading_room_digital_1795706794486.jpg',
+  },
+  {
+    label: 'Sudut Baca Tenang',
+    url: '/src/assets/images/hero_quiet_reading_alcove_1797425234638.jpg',
+  },
+] as const;
+
 function isSafeBookCoverInput(url: string): boolean {
   const trimmed = url.trim();
   if (!trimmed) return true;
@@ -184,9 +227,38 @@ async function compressCoverFileToDataUrl(file: File): Promise<string> {
   });
 }
 
+const MAX_PDF_BYTES = 12 * 1024 * 1024;
+
+function formatPdfSize(bytes?: number): string {
+  if (!bytes || bytes <= 0) return '0 KB';
+  if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+async function validatePdfFile(file: File): Promise<File> {
+  const isPdfType =
+    file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf');
+  if (!isPdfType) {
+    throw new Error('Harap pilih dokumen berformat PDF (.pdf).');
+  }
+  if (file.size <= 0) {
+    throw new Error('File PDF tidak boleh kosong.');
+  }
+  if (file.size > MAX_PDF_BYTES) {
+    throw new Error('Ukuran file PDF melebihi batas maksimal 12 MB.');
+  }
+  const head = await file.slice(0, 64).text();
+  const headerPos = head.indexOf('%PDF-');
+  if (headerPos === -1 || headerPos > 16) {
+    throw new Error('Isi file tidak valid. Pastikan file merupakan dokumen PDF asli (.pdf).');
+  }
+  return file;
+}
+
 export function AdminDashboard({
   activeTab,
   books,
+  heroSlides,
   members,
   loans,
   reservations,
@@ -200,7 +272,14 @@ export function AdminDashboard({
   onCreateBook,
   onUpdateBook,
   onDeleteBook,
+  onUploadBookPdf,
+  onDeleteBookPdf,
+  onUploadGalleryImage,
+  onSaveGallerySlides,
+  onResetGallerySlides,
   onCreateLoan,
+  onApproveLoan,
+  onRejectLoan,
   onReturnLoan,
   onExtendLoan,
   onPayFine,
@@ -233,6 +312,7 @@ export function AdminDashboard({
     sampleExcerpt: '',
   });
   const [bookFormError, setBookFormError] = useState<string | null>(null);
+  const [bookFormPdf, setBookFormPdf] = useState<File | null>(null);
   const [bookSubmitting, setBookSubmitting] = useState(false);
 
   const [coverModalOpen, setCoverModalOpen] = useState(false);
@@ -241,7 +321,16 @@ export function AdminDashboard({
   const [coverError, setCoverError] = useState<string | null>(null);
   const [coverSaving, setCoverSaving] = useState(false);
 
-  const [loanFilter, setLoanFilter] = useState<'all' | 'active' | 'overdue' | 'returned'>('all');
+  const [pdfModalOpen, setPdfModalOpen] = useState(false);
+  const [pdfBookId, setPdfBookId] = useState<string>(books[0]?.id ?? '');
+  const [pdfDraftFile, setPdfDraftFile] = useState<File | null>(null);
+  const [pdfError, setPdfError] = useState<string | null>(null);
+  const [pdfSaving, setPdfSaving] = useState(false);
+  const [previewPdfBook, setPreviewPdfBook] = useState<Book | null>(null);
+
+  const [loanFilter, setLoanFilter] = useState<
+    'all' | 'pending_approval' | 'active' | 'overdue' | 'rejected' | 'returned'
+  >('all');
   const [loanSearch, setLoanSearch] = useState('');
   const [loanModalOpen, setLoanModalOpen] = useState(false);
   const [newLoanForm, setNewLoanForm] = useState({
@@ -249,6 +338,10 @@ export function AdminDashboard({
     memberId: members[0]?.id ?? '',
     durationDays: 7 as 7 | 14,
   });
+  const [rejectLoanTarget, setRejectLoanTarget] = useState<Loan | null>(null);
+  const [loanRejectReason, setLoanRejectReason] = useState('');
+  const [loanRejectError, setLoanRejectError] = useState<string | null>(null);
+  const [loanDecisionBusy, setLoanDecisionBusy] = useState(false);
 
   const [memberSearch, setMemberSearch] = useState('');
   const [memberStatusFilter, setMemberStatusFilter] = useState<'all' | 'active' | 'suspended'>('all');
@@ -278,6 +371,25 @@ export function AdminDashboard({
   });
   const [reportBusy, setReportBusy] = useState(false);
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
+
+  const [galleryDraft, setGalleryDraft] = useState<HeroSlide[]>(heroSlides);
+  const [galleryDirty, setGalleryDirty] = useState(false);
+  const [gallerySaving, setGallerySaving] = useState(false);
+  const [galleryEditorTargetId, setGalleryEditorTargetId] = useState<string | null>(null);
+  const [galleryIsAddingNew, setGalleryIsAddingNew] = useState(false);
+  const [gallerySlideForm, setGallerySlideForm] = useState({
+    imageUrl: '',
+    caption: '',
+    alt: '',
+  });
+  const [galleryUploadBusy, setGalleryUploadBusy] = useState(false);
+  const [galleryModalError, setGalleryModalError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!galleryDirty) {
+      setGalleryDraft(heroSlides);
+    }
+  }, [heroSlides, galleryDirty]);
 
   const filteredBooks = useMemo(() => {
     const q = bookSearch.trim().toLowerCase();
@@ -341,6 +453,11 @@ export function AdminDashboard({
     [loans]
   );
 
+  const pendingApprovalLoans = useMemo(
+    () => loans.filter((l) => l.status === 'pending_approval'),
+    [loans]
+  );
+
   const liveReviewFineLoan = useMemo(
     () => loans.find((l) => l.id === reviewFineLoanId) ?? null,
     [loans, reviewFineLoanId]
@@ -352,6 +469,7 @@ export function AdminDashboard({
   function openAddBookModal() {
     setEditingBook(null);
     setBookFormError(null);
+    setBookFormPdf(null);
     setBookForm({
       title: '',
       author: '',
@@ -371,6 +489,7 @@ export function AdminDashboard({
   function openEditBookModal(book: Book) {
     setEditingBook(book);
     setBookFormError(null);
+    setBookFormPdf(null);
     setBookForm({
       title: book.title,
       author: book.author,
@@ -403,6 +522,19 @@ export function AdminDashboard({
     }
   }
 
+  async function handleBookFormPdfUpload(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setBookFormError(null);
+    try {
+      const validated = await validatePdfFile(file);
+      setBookFormPdf(validated);
+    } catch (err) {
+      setBookFormError(err instanceof Error ? err.message : 'Gagal membaca file PDF.');
+    }
+  }
+
   function openCoverMenuModal(targetBook?: Book) {
     const chosen = targetBook ?? books[0] ?? null;
     if (!chosen) return;
@@ -410,6 +542,66 @@ export function AdminDashboard({
     setCoverDraftUrl(chosen.coverUrl);
     setCoverError(null);
     setCoverModalOpen(true);
+  }
+
+  function openPdfMenuModal(targetBook?: Book) {
+    const chosen = targetBook ?? books[0] ?? null;
+    if (!chosen) return;
+    setPdfBookId(chosen.id);
+    setPdfDraftFile(null);
+    setPdfError(null);
+    setPdfModalOpen(true);
+  }
+
+  function handlePdfBookChange(nextBookId: string) {
+    setPdfBookId(nextBookId);
+    setPdfDraftFile(null);
+    setPdfError(null);
+  }
+
+  async function handlePdfModalFileSelect(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setPdfError(null);
+    try {
+      const validated = await validatePdfFile(file);
+      setPdfDraftFile(validated);
+    } catch (err) {
+      setPdfError(err instanceof Error ? err.message : 'Gagal membaca file PDF.');
+    }
+  }
+
+  async function handleSavePdfMenu(e: React.FormEvent) {
+    e.preventDefault();
+    if (!pdfBookId || !pdfDraftFile) {
+      setPdfError('Pilih file PDF (.pdf) terlebih dahulu.');
+      return;
+    }
+    setPdfSaving(true);
+    setPdfError(null);
+    try {
+      await onUploadBookPdf(pdfBookId, pdfDraftFile);
+      setPdfDraftFile(null);
+      setPdfModalOpen(false);
+    } catch (err) {
+      setPdfError(err instanceof Error ? err.message : 'Gagal menyimpan file PDF buku.');
+    } finally {
+      setPdfSaving(false);
+    }
+  }
+
+  async function handleRemovePdfForBook(bookId: string) {
+    setPdfSaving(true);
+    setPdfError(null);
+    try {
+      await onDeleteBookPdf(bookId);
+      setPdfDraftFile(null);
+    } catch (err) {
+      setPdfError(err instanceof Error ? err.message : 'Gagal menghapus file PDF buku.');
+    } finally {
+      setPdfSaving(false);
+    }
   }
 
   function handleCoverBookChange(nextBookId: string) {
@@ -470,13 +662,22 @@ export function AdminDashboard({
       };
       if (editingBook) {
         await onUpdateBook(editingBook.id, payload);
+        if (bookFormPdf) {
+          await onUploadBookPdf(editingBook.id, bookFormPdf);
+        }
       } else {
-        await onCreateBook({
+        const created = await onCreateBook({
           ...payload,
           coverUrl: payload.coverUrl || undefined,
         });
+        if (bookFormPdf && created?.id) {
+          await onUploadBookPdf(created.id, bookFormPdf);
+        }
       }
+      setBookFormPdf(null);
       setBookModalOpen(false);
+    } catch (err) {
+      setBookFormError(err instanceof Error ? err.message : 'Gagal menyimpan koleksi buku.');
     } finally {
       setBookSubmitting(false);
     }
@@ -1287,6 +1488,15 @@ export function AdminDashboard({
             </button>
             <button
               type="button"
+              onClick={() => openPdfMenuModal()}
+              disabled={books.length === 0}
+              className="inline-flex items-center gap-2 px-3.5 py-2 text-sm font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-[#111723] border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+            >
+              <FileUp className="w-4 h-4 text-[#1A2B5E] dark:text-indigo-400" />
+              <span>Tambah PDF</span>
+            </button>
+            <button
+              type="button"
               onClick={() => {
                 setBarcodeTargetBookId(books[0]?.id ?? null);
                 onNavigateTab('barcodes');
@@ -1417,7 +1627,28 @@ export function AdminDashboard({
                       </HoverPop>
                     </td>
                     <td className="py-3 px-4 font-mono tabular-nums text-xs text-slate-600 dark:text-slate-300 whitespace-nowrap">
-                      {book.isbn}
+                      <div>{book.isbn}</div>
+                      <div className="mt-1">
+                        {book.hasPdf ? (
+                          <button
+                            type="button"
+                            onClick={() => setPreviewPdfBook(book)}
+                            className="inline-flex items-center gap-1 text-[11px] font-sans font-semibold text-emerald-700 dark:text-emerald-400 hover:underline cursor-pointer"
+                          >
+                            <FileCheck2 className="w-3 h-3 shrink-0" />
+                            <span>PDF Tersedia ({formatPdfSize(book.pdfFileSize)})</span>
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => openPdfMenuModal(book)}
+                            className="inline-flex items-center gap-1 text-[11px] font-sans text-slate-400 dark:text-slate-500 hover:text-[#1A2B5E] dark:hover:text-indigo-400 cursor-pointer"
+                          >
+                            <FileText className="w-3 h-3 shrink-0" />
+                            <span>Belum ada PDF</span>
+                          </button>
+                        )}
+                      </div>
                     </td>
                     <td className="py-3 px-4 text-xs text-slate-600 dark:text-slate-300">
                       <div className="font-medium text-slate-800 dark:text-slate-200">
@@ -1456,6 +1687,30 @@ export function AdminDashboard({
                     </td>
                     <td className="py-3 px-4 text-right whitespace-nowrap">
                       <div className="inline-flex items-center gap-1">
+                        <HoverPop
+                          as="span"
+                          className="inline-flex"
+                          placement="top"
+                          widthClass="w-48"
+                          content={
+                            <div className="text-[11px] font-medium text-slate-700 dark:text-slate-200">
+                              Tambah / Kelola File PDF
+                            </div>
+                          }
+                        >
+                          <button
+                            type="button"
+                            onClick={() => openPdfMenuModal(book)}
+                            aria-label={`Kelola PDF ${book.title}`}
+                            className={`p-2 rounded-md transition-colors cursor-pointer hover-pop-subtle ${
+                              book.hasPdf
+                                ? 'text-emerald-600 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-950/50'
+                                : 'text-slate-500 dark:text-slate-400 hover:text-[#1A2B5E] dark:hover:text-indigo-400 hover:bg-indigo-50 dark:hover:bg-indigo-950/50'
+                            }`}
+                          >
+                            <FileUp className="w-4 h-4" />
+                          </button>
+                        </HoverPop>
                         <HoverPop
                           as="span"
                           className="inline-flex"
@@ -1785,6 +2040,59 @@ export function AdminDashboard({
                       className="w-full px-3 py-2 text-sm bg-white dark:bg-[#0B0F17] border border-slate-200 dark:border-slate-800 rounded-lg text-slate-900 dark:text-slate-100 focus:outline-none focus:border-[#1A2B5E] dark:focus:border-indigo-500"
                     />
                   </div>
+                  <div className="sm:col-span-2">
+                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                      File PDF Buku Virtual (Opsional, Maks. 12 MB)
+                    </label>
+                    <div className="p-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-[#F6F7FA]/80 dark:bg-[#0B0F17] flex flex-wrap items-center justify-between gap-3">
+                      <div className="min-w-0 flex-1">
+                        {bookFormPdf ? (
+                          <div className="text-xs">
+                            <div className="font-semibold text-emerald-700 dark:text-emerald-400 truncate">
+                              Siap diunggah: {bookFormPdf.name}
+                            </div>
+                            <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                              {formatPdfSize(bookFormPdf.size)}
+                            </div>
+                          </div>
+                        ) : editingBook?.hasPdf ? (
+                          <div className="text-xs">
+                            <div className="font-semibold text-slate-900 dark:text-slate-100 truncate">
+                              PDF aktif: {editingBook.pdfFileName || `${editingBook.id}.pdf`}
+                            </div>
+                            <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                              {formatPdfSize(editingBook.pdfFileSize)} · Dapat diakses anggota setelah ACC
+                            </div>
+                          </div>
+                        ) : (
+                          <div className="text-xs text-slate-500 dark:text-slate-400">
+                            Belum ada file PDF. Anggota hanya dapat mengakses PDF jika file diunggah dan peminjaman telah di-ACC petugas.
+                          </div>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <label className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-[#1A2B5E] hover:bg-[#132047] dark:bg-indigo-600 dark:hover:bg-indigo-500 rounded-lg cursor-pointer">
+                          <FileUp className="w-3.5 h-3.5" />
+                          <span>{bookFormPdf || editingBook?.hasPdf ? 'Ganti PDF' : 'Pilih PDF'}</span>
+                          <input
+                            type="file"
+                            accept="application/pdf,.pdf"
+                            onChange={handleBookFormPdfUpload}
+                            className="sr-only"
+                          />
+                        </label>
+                        {bookFormPdf && (
+                          <button
+                            type="button"
+                            onClick={() => setBookFormPdf(null)}
+                            className="px-2.5 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg hover:bg-slate-50 cursor-pointer"
+                          >
+                            Batal File
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  </div>
                 </div>
                 <div className="flex items-center justify-end gap-3 pt-2 border-t border-slate-100 dark:border-slate-800">
                   <button
@@ -1982,6 +2290,188 @@ export function AdminDashboard({
             </div>
           </div>
         )}
+
+        {/* Dedicated Add / Manage Book PDF Modal */}
+        {pdfModalOpen && (
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="pdf-modal-title"
+            className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/55 dark:bg-black/75 backdrop-blur-xs p-4"
+            onClick={() => {
+              if (!pdfSaving) setPdfModalOpen(false);
+            }}
+          >
+            <div
+              className="bg-white dark:bg-[#111723] border border-slate-200/90 dark:border-slate-800 rounded-2xl w-full max-w-lg shadow-xl overflow-hidden max-h-[90vh] flex flex-col"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-center justify-between px-6 py-4 border-b border-slate-200 dark:border-slate-800">
+                <div className="flex items-center gap-2.5">
+                  <div className="w-9 h-9 rounded-lg bg-[#1A2B5E] dark:bg-indigo-600 text-white flex items-center justify-center shrink-0">
+                    <FileUp className="w-4 h-4" />
+                  </div>
+                  <div>
+                    <h2
+                      id="pdf-modal-title"
+                      className="text-base font-bold text-slate-900 dark:text-slate-100"
+                    >
+                      Tambah & Kelola File PDF Buku
+                    </h2>
+                    <p className="text-xs text-slate-500 dark:text-slate-400">
+                      Unggah dokumen PDF resmi koleksi untuk akses baca virtual anggota pasca-ACC
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={pdfSaving}
+                  onClick={() => setPdfModalOpen(false)}
+                  className="p-1.5 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 rounded-md cursor-pointer"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              {(() => {
+                const selectedPdfBook = books.find((b) => b.id === pdfBookId) ?? null;
+                return (
+                  <form onSubmit={handleSavePdfMenu} className="p-6 space-y-4 overflow-y-auto">
+                    <div>
+                      <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                        Pilih Buku Koleksi
+                      </label>
+                      <select
+                        value={pdfBookId}
+                        onChange={(e) => handlePdfBookChange(e.target.value)}
+                        className="w-full px-3 py-2 text-sm bg-white dark:bg-[#0B0F17] border border-slate-200 dark:border-slate-800 rounded-lg text-slate-900 dark:text-slate-100 focus:outline-none focus:border-[#1A2B5E] dark:focus:border-indigo-500"
+                      >
+                        {books.map((b) => (
+                          <option key={b.id} value={b.id}>
+                            {b.title} {b.hasPdf ? '✓ [Ada PDF]' : '— [Belum ada PDF]'}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    {selectedPdfBook && (
+                      <div className="p-4 rounded-xl bg-[#F6F7FA] dark:bg-[#0B0F17] border border-slate-200/80 dark:border-slate-800 space-y-3">
+                        <div className="flex items-start justify-between gap-3">
+                          <div className="min-w-0">
+                            <div className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
+                              {selectedPdfBook.title}
+                            </div>
+                            <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                              {selectedPdfBook.author} · {selectedPdfBook.isbn}
+                            </div>
+                          </div>
+                          {selectedPdfBook.hasPdf ? (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-semibold bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 rounded-md shrink-0">
+                              <FileCheck2 className="w-3 h-3" />
+                              PDF Aktif
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 rounded-md shrink-0">
+                              Belum Ada PDF
+                            </span>
+                          )}
+                        </div>
+
+                        {selectedPdfBook.hasPdf && (
+                          <div className="pt-2.5 border-t border-slate-200/80 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs">
+                            <div className="min-w-0">
+                              <div className="font-mono text-slate-800 dark:text-slate-200 truncate">
+                                {selectedPdfBook.pdfFileName || `${selectedPdfBook.id}.pdf`}
+                              </div>
+                              <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                                Ukuran {formatPdfSize(selectedPdfBook.pdfFileSize)}
+                              </div>
+                            </div>
+                            <div className="flex items-center gap-2 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => setPreviewPdfBook(selectedPdfBook)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-[#1A2B5E] dark:text-indigo-300 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 rounded-md cursor-pointer"
+                              >
+                                <FileText className="w-3.5 h-3.5" />
+                                <span>Pratinjau PDF</span>
+                              </button>
+                              <button
+                                type="button"
+                                disabled={pdfSaving}
+                                onClick={() => handleRemovePdfForBook(selectedPdfBook.id)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-red-700 dark:text-red-300 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 hover:bg-red-100 rounded-md cursor-pointer disabled:opacity-50"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                                <span>Hapus PDF</span>
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    <div className="p-4 rounded-xl border border-dashed border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0B0F17]/60 text-center space-y-2.5">
+                      <FileUp className="w-7 h-7 mx-auto text-[#1A2B5E] dark:text-indigo-400" />
+                      <div>
+                        <p className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                          {pdfDraftFile
+                            ? `File terpilih: ${pdfDraftFile.name} (${formatPdfSize(pdfDraftFile.size)})`
+                            : 'Pilih file PDF buku dari komputer Anda'}
+                        </p>
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                          Format wajib .pdf · Ukuran maksimal 12 MB
+                        </p>
+                      </div>
+                      <label className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-[#1A2B5E] hover:bg-[#132047] dark:bg-indigo-600 dark:hover:bg-indigo-500 rounded-lg cursor-pointer">
+                        <FileUp className="w-3.5 h-3.5" />
+                        <span>{pdfDraftFile ? 'Ganti Pilihan PDF' : 'Pilih File PDF'}</span>
+                        <input
+                          type="file"
+                          accept="application/pdf,.pdf"
+                          onChange={handlePdfModalFileSelect}
+                          className="sr-only"
+                        />
+                      </label>
+                    </div>
+
+                    {pdfError && (
+                      <p className="text-xs text-red-600 dark:text-red-400">{pdfError}</p>
+                    )}
+
+                    <div className="flex items-center justify-end gap-3 pt-2 border-t border-slate-100 dark:border-slate-800">
+                      <button
+                        type="button"
+                        disabled={pdfSaving}
+                        onClick={() => setPdfModalOpen(false)}
+                        className="px-4 py-2 text-sm font-medium text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 cursor-pointer"
+                      >
+                        Tutup
+                      </button>
+                      <button
+                        type="submit"
+                        disabled={pdfSaving || !pdfDraftFile}
+                        className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-semibold text-white bg-[#1A2B5E] hover:bg-[#132047] dark:bg-indigo-600 dark:hover:bg-indigo-500 rounded-lg disabled:opacity-50 cursor-pointer"
+                      >
+                        <FileUp className="w-4 h-4" />
+                        <span>{pdfSaving ? 'Mengunggah...' : 'Simpan File PDF'}</span>
+                      </button>
+                    </div>
+                  </form>
+                );
+              })()}
+            </div>
+          </div>
+        )}
+
+        {previewPdfBook && (
+          <VirtualBookReaderModal
+            book={previewPdfBook}
+            authToken={authToken}
+            isAdminPreview
+            onClose={() => setPreviewPdfBook(null)}
+          />
+        )}
       </div>
     );
   }
@@ -2041,12 +2531,14 @@ export function AdminDashboard({
               className="w-full pl-9 pr-4 py-2 text-sm bg-white dark:bg-[#111723] border border-slate-200/90 dark:border-slate-800 rounded-xl text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-900/15 focus:border-[#1A2B5E] dark:focus:border-indigo-500"
             />
           </div>
-          <div className="flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-900 rounded-lg border border-slate-200/60 dark:border-slate-800">
+          <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 dark:bg-slate-900 rounded-lg border border-slate-200/60 dark:border-slate-800">
             {(
               [
                 ['all', `Semua (${loans.length})`],
+                ['pending_approval', `Menunggu ACC (${pendingApprovalLoans.length})`],
                 ['active', `Aktif (${loans.filter((l) => l.status === 'active').length})`],
                 ['overdue', `Terlambat (${loans.filter((l) => l.status === 'overdue').length})`],
+                ['rejected', `Ditolak (${loans.filter((l) => l.status === 'rejected').length})`],
                 ['returned', `Selesai (${loans.filter((l) => l.status === 'returned').length})`],
               ] as const
             ).map(([key, label]) => (
@@ -2065,6 +2557,92 @@ export function AdminDashboard({
             ))}
           </div>
         </div>
+
+        {/* Pending Officer Approval (ACC Petugas) Strip */}
+        {pendingApprovalLoans.length > 0 && (
+          <div className="bg-indigo-50/80 dark:bg-indigo-950/35 border border-indigo-200/90 dark:border-indigo-800/80 rounded-xl p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <div className="w-9 h-9 rounded-lg bg-[#1A2B5E] dark:bg-indigo-600 flex items-center justify-center text-white shrink-0">
+                  <Clock className="w-4 h-4" />
+                </div>
+                <div>
+                  <p className="text-sm font-semibold text-indigo-950 dark:text-indigo-100">
+                    {pendingApprovalLoans.length} pengajuan peminjaman menunggu ACC petugas
+                  </p>
+                  <p className="text-xs text-indigo-900/80 dark:text-indigo-300 mt-0.5">
+                    Setelah di-ACC, stok buku akan terpotong dan anggota langsung dapat membuka buku virtual (PDF).
+                  </p>
+                </div>
+              </div>
+              {loanFilter !== 'pending_approval' && (
+                <button
+                  type="button"
+                  onClick={() => setLoanFilter('pending_approval')}
+                  className="px-3 py-1.5 text-xs font-semibold text-[#1A2B5E] dark:text-indigo-200 bg-white dark:bg-slate-900 border border-indigo-200 dark:border-indigo-700 hover:bg-indigo-50 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  Filter Menunggu ACC
+                </button>
+              )}
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              {pendingApprovalLoans.map((reqLoan) => {
+                const targetBook = books.find((b) => b.id === reqLoan.bookId);
+                const stockLeft = targetBook?.availableCopies ?? 0;
+                return (
+                  <div
+                    key={reqLoan.id}
+                    className="p-3.5 rounded-xl bg-white dark:bg-[#111723] border border-indigo-200/80 dark:border-slate-800 flex items-center justify-between gap-3"
+                  >
+                    <div className="min-w-0">
+                      <div className="text-xs font-mono text-[#1A2B5E] dark:text-indigo-400 font-semibold">
+                        {reqLoan.loanCode} · Durasi {reqLoan.requestedDurationDays ?? 7} Hari
+                      </div>
+                      <div className="text-sm font-semibold text-slate-900 dark:text-slate-100 truncate mt-0.5">
+                        {reqLoan.bookTitle}
+                      </div>
+                      <div className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
+                        Pemohon: <span className="font-medium text-slate-800 dark:text-slate-200">{reqLoan.memberName}</span> ({reqLoan.memberCode}) · Stok: {stockLeft}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        disabled={submittingActionId === reqLoan.id || stockLeft <= 0}
+                        onClick={async () => {
+                          setSubmittingActionId(reqLoan.id);
+                          try {
+                            await onApproveLoan(reqLoan.id);
+                          } finally {
+                            setSubmittingActionId(null);
+                          }
+                        }}
+                        className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded-lg whitespace-nowrap shrink-0 disabled:opacity-50 cursor-pointer"
+                      >
+                        <CheckCircle2 className="w-3.5 h-3.5" />
+                        <span>ACC</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={submittingActionId === reqLoan.id}
+                        onClick={() => {
+                          setRejectLoanTarget(reqLoan);
+                          setLoanRejectReason('');
+                          setLoanRejectError(null);
+                        }}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-red-700 dark:text-red-300 bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-800 hover:bg-red-100 rounded-lg whitespace-nowrap shrink-0 disabled:opacity-50 cursor-pointer"
+                      >
+                        <XCircle className="w-3.5 h-3.5" />
+                        <span>Tolak</span>
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
 
         {/* Pending Fine Proof Verification Strip */}
         {pendingFineProofLoans.length > 0 && (
@@ -2138,21 +2716,50 @@ export function AdminDashboard({
                       {formatDateId(loan.borrowedAt)}
                     </td>
                     <td className="py-3 px-4 font-mono tabular-nums text-xs text-slate-600 dark:text-slate-300 whitespace-nowrap">
-                      <div>{formatDateId(loan.dueAt)}</div>
-                      {loan.status !== 'returned' && (
-                        <div
-                          className={`text-[11px] mt-0.5 ${
-                            loan.status === 'overdue'
-                              ? 'text-red-600 dark:text-red-400 font-medium'
-                              : 'text-slate-400 dark:text-slate-500'
-                          }`}
-                        >
-                          {getDueCountdownText(loan.dueAt, loan.status)}
+                      {loan.status === 'pending_approval' ? (
+                        <div className="text-amber-700 dark:text-amber-400 font-sans font-medium">
+                          Menunggu ACC ({loan.requestedDurationDays ?? 7} hr)
                         </div>
+                      ) : loan.status === 'rejected' ? (
+                        <div className="text-slate-400 dark:text-slate-500 font-sans">
+                          Dibatalkan
+                        </div>
+                      ) : (
+                        <>
+                          <div>{formatDateId(loan.dueAt)}</div>
+                          {loan.status !== 'returned' && (
+                            <div
+                              className={`text-[11px] mt-0.5 ${
+                                loan.status === 'overdue'
+                                  ? 'text-red-600 dark:text-red-400 font-medium'
+                                  : 'text-slate-400 dark:text-slate-500'
+                              }`}
+                            >
+                              {getDueCountdownText(loan.dueAt, loan.status)}
+                            </div>
+                          )}
+                        </>
                       )}
                     </td>
                     <td className="py-3 px-4 whitespace-nowrap text-xs font-medium">
-                      {loan.status === 'returned' ? (
+                      {loan.status === 'pending_approval' ? (
+                        <span className="inline-flex items-center gap-1.5 text-amber-700 dark:text-amber-400">
+                          <Clock className="w-3.5 h-3.5" />
+                          Menunggu ACC
+                        </span>
+                      ) : loan.status === 'rejected' ? (
+                        <div>
+                          <span className="inline-flex items-center gap-1.5 text-red-600 dark:text-red-400">
+                            <XCircle className="w-3.5 h-3.5" />
+                            Ditolak
+                          </span>
+                          {loan.rejectionReason && (
+                            <div className="text-[11px] text-slate-500 dark:text-slate-400 font-normal max-w-[160px] truncate mt-0.5">
+                              {loan.rejectionReason}
+                            </div>
+                          )}
+                        </div>
+                      ) : loan.status === 'returned' ? (
                         <span className="inline-flex items-center gap-1.5 text-emerald-700 dark:text-emerald-400">
                           <CheckCircle2 className="w-3.5 h-3.5" />
                           Dikembalikan
@@ -2165,7 +2772,7 @@ export function AdminDashboard({
                       ) : (
                         <span className="inline-flex items-center gap-1.5 text-[#1A2B5E] dark:text-indigo-400">
                           <Clock className="w-3.5 h-3.5" />
-                          Dipinjam
+                          Dipinjam (ACC)
                         </span>
                       )}
                     </td>
@@ -2236,7 +2843,38 @@ export function AdminDashboard({
                             Lunasi Denda
                           </button>
                         )}
-                        {loan.status !== 'returned' ? (
+                        {loan.status === 'pending_approval' ? (
+                          <>
+                            <button
+                              type="button"
+                              disabled={submittingActionId === loan.id}
+                              onClick={async () => {
+                                setSubmittingActionId(loan.id);
+                                try {
+                                  await onApproveLoan(loan.id);
+                                } finally {
+                                  setSubmittingActionId(null);
+                                }
+                              }}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded-md cursor-pointer disabled:opacity-50"
+                            >
+                              <CheckCircle2 className="w-3.5 h-3.5" />
+                              <span>ACC</span>
+                            </button>
+                            <button
+                              type="button"
+                              disabled={submittingActionId === loan.id}
+                              onClick={() => {
+                                setRejectLoanTarget(loan);
+                                setLoanRejectReason('');
+                                setLoanRejectError(null);
+                              }}
+                              className="px-2.5 py-1 text-xs font-medium text-red-700 dark:text-red-300 bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-800 hover:bg-red-100 rounded-md cursor-pointer disabled:opacity-50"
+                            >
+                              Tolak
+                            </button>
+                          </>
+                        ) : loan.status === 'active' || loan.status === 'overdue' ? (
                           <>
                             {loan.status === 'active' && loan.extendedCount === 0 && (
                               <button
@@ -2271,6 +2909,10 @@ export function AdminDashboard({
                               Kembalikan
                             </button>
                           </>
+                        ) : loan.status === 'rejected' ? (
+                          <span className="text-xs font-mono text-red-500 dark:text-red-400">
+                            {formatDateId(loan.rejectedAt ?? null)}
+                          </span>
                         ) : (
                           <span className="text-xs font-mono text-slate-400">
                             {formatDateId(loan.returnedAt)}
@@ -2393,7 +3035,11 @@ export function AdminDashboard({
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                 {members.map((m) => {
                   const activeCount = loans.filter(
-                    (l) => l.memberId === m.id && l.status !== 'returned'
+                    (l) =>
+                      l.memberId === m.id &&
+                      (l.status === 'pending_approval' ||
+                        l.status === 'active' ||
+                        l.status === 'overdue')
                   ).length;
                   return (
                     <tr key={m.id}>
@@ -2687,6 +3333,109 @@ export function AdminDashboard({
         )}
         {deleteMemberConfirmModal}
         {fineReviewModal}
+
+        {/* Reject Pending Loan Modal */}
+        {rejectLoanTarget && (
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="reject-loan-title"
+            className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/55 dark:bg-black/75 backdrop-blur-xs p-4"
+            onClick={() => {
+              if (!loanDecisionBusy) setRejectLoanTarget(null);
+            }}
+          >
+            <div
+              className="bg-white dark:bg-[#111723] border border-slate-200/90 dark:border-slate-800 rounded-2xl w-full max-w-md shadow-xl overflow-hidden"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-center justify-between px-6 py-4 border-b border-slate-200 dark:border-slate-800">
+                <h2
+                  id="reject-loan-title"
+                  className="text-base font-bold text-slate-900 dark:text-slate-100"
+                >
+                  Tolak Pengajuan Peminjaman
+                </h2>
+                <button
+                  type="button"
+                  disabled={loanDecisionBusy}
+                  onClick={() => setRejectLoanTarget(null)}
+                  className="p-1.5 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  const reason = loanRejectReason.trim();
+                  if (reason.length < 4) {
+                    setLoanRejectError('Tuliskan alasan penolakan minimal 4 karakter.');
+                    return;
+                  }
+                  setLoanDecisionBusy(true);
+                  setLoanRejectError(null);
+                  try {
+                    await onRejectLoan(rejectLoanTarget.id, reason);
+                    setRejectLoanTarget(null);
+                  } catch (err) {
+                    setLoanRejectError(
+                      err instanceof Error ? err.message : 'Gagal menolak pengajuan.'
+                    );
+                  } finally {
+                    setLoanDecisionBusy(false);
+                  }
+                }}
+                className="p-6 space-y-4"
+              >
+                <div className="p-3 rounded-xl bg-[#F6F7FA] dark:bg-[#0B0F17] border border-slate-200/80 dark:border-slate-800 text-xs space-y-1">
+                  <div className="font-mono text-[#1A2B5E] dark:text-indigo-400 font-semibold">
+                    {rejectLoanTarget.loanCode}
+                  </div>
+                  <div className="font-semibold text-slate-900 dark:text-slate-100">
+                    {rejectLoanTarget.bookTitle}
+                  </div>
+                  <div className="text-slate-500 dark:text-slate-400">
+                    Pemohon: {rejectLoanTarget.memberName} ({rejectLoanTarget.memberCode})
+                  </div>
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Alasan Penolakan
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={loanRejectReason}
+                    onChange={(e) => setLoanRejectReason(e.target.value)}
+                    placeholder="Contoh: Buku sedang dalam pemeliharaan atau melebihi batas pinjam"
+                    className="w-full px-3 py-2 text-sm bg-white dark:bg-[#0B0F17] border border-slate-200 dark:border-slate-800 rounded-lg text-slate-900 dark:text-slate-100 focus:outline-none focus:border-[#1A2B5E] dark:focus:border-indigo-500"
+                  />
+                </div>
+                {loanRejectError && (
+                  <p className="text-xs text-red-600 dark:text-red-400">{loanRejectError}</p>
+                )}
+                <div className="flex items-center justify-end gap-2.5 pt-2 border-t border-slate-100 dark:border-slate-800">
+                  <button
+                    type="button"
+                    disabled={loanDecisionBusy}
+                    onClick={() => setRejectLoanTarget(null)}
+                    className="px-4 py-2 text-sm font-medium text-slate-600 dark:text-slate-300 cursor-pointer"
+                  >
+                    Batal
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={loanDecisionBusy}
+                    className="px-4 py-2 text-sm font-semibold text-white bg-red-600 hover:bg-red-700 rounded-lg disabled:opacity-50 cursor-pointer"
+                  >
+                    {loanDecisionBusy ? 'Memproses...' : 'Tolak Pengajuan'}
+                  </button>
+                </div>
+              </form>
+            </div>
+          </div>
+        )}
       </div>
     );
   }
@@ -2799,7 +3548,11 @@ export function AdminDashboard({
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                 {filteredMembers.map((m) => {
                   const activeCount = loans.filter(
-                    (l) => l.memberId === m.id && l.status !== 'returned'
+                    (l) =>
+                      l.memberId === m.id &&
+                      (l.status === 'pending_approval' ||
+                        l.status === 'active' ||
+                        l.status === 'overdue')
                   ).length;
                   return (
                     <tr
@@ -3021,6 +3774,525 @@ export function AdminDashboard({
   // =========================================================================
   if (activeTab === 'barcodes') {
     return <BookBarcodePlugin books={books} initialBookId={barcodeTargetBookId} />;
+  }
+
+  // =========================================================================
+  // TAB 6: GALERI FOTO BERANDA (HERO SLIDER MANAGER)
+  // =========================================================================
+  if (activeTab === 'gallery') {
+    function openEditGallerySlide(slide: HeroSlide) {
+      setGalleryIsAddingNew(false);
+      setGalleryEditorTargetId(slide.id);
+      setGallerySlideForm({
+        imageUrl: slide.imageUrl,
+        caption: slide.caption,
+        alt: slide.alt,
+      });
+      setGalleryModalError(null);
+    }
+
+    function openAddGallerySlide() {
+      setGalleryIsAddingNew(true);
+      setGalleryEditorTargetId(null);
+      setGallerySlideForm({
+        imageUrl: GALLERY_PRESETS[0].url,
+        caption: `Sorotan Kazyfi Library #${galleryDraft.length + 1}`,
+        alt: 'Galeri perpustakaan Kazyfi Library',
+      });
+      setGalleryModalError(null);
+    }
+
+    function closeGallerySlideModal() {
+      setGalleryIsAddingNew(false);
+      setGalleryEditorTargetId(null);
+      setGalleryModalError(null);
+    }
+
+    async function handleGalleryFilePicked(file: File) {
+      const validTypes = ['image/jpeg', 'image/jpg', 'image/png', 'image/webp'];
+      if (!validTypes.includes(file.type) && !/\.(jpe?g|png|webp)$/i.test(file.name)) {
+        setGalleryModalError('Format foto harus berupa JPG, PNG, atau WEBP.');
+        return;
+      }
+      if (file.size > 8 * 1024 * 1024) {
+        setGalleryModalError('Ukuran foto maksimal 8 MB.');
+        return;
+      }
+      setGalleryModalError(null);
+      setGalleryUploadBusy(true);
+      try {
+        const uploadedUrl = await onUploadGalleryImage(file);
+        setGallerySlideForm((prev) => ({
+          ...prev,
+          imageUrl: uploadedUrl,
+        }));
+      } catch (err) {
+        setGalleryModalError(
+          err instanceof Error ? err.message : 'Gagal mengunggah foto galeri.'
+        );
+      } finally {
+        setGalleryUploadBusy(false);
+      }
+    }
+
+    async function handleApplyAndSaveSlide(e: React.FormEvent) {
+      e.preventDefault();
+      const imageUrl = gallerySlideForm.imageUrl.trim();
+      const caption = gallerySlideForm.caption.trim() || 'Galeri Kazyfi Library';
+      const alt = gallerySlideForm.alt.trim() || caption;
+      if (!imageUrl) {
+        setGalleryModalError('Silakan unggah foto, pilih preset, atau masukkan URL foto.');
+        return;
+      }
+
+      let nextSlides: HeroSlide[];
+      const now = new Date().toISOString();
+      if (galleryIsAddingNew) {
+        if (galleryDraft.length >= 10) {
+          setGalleryModalError('Maksimal 10 foto slide pada galeri beranda.');
+          return;
+        }
+        nextSlides = [
+          ...galleryDraft,
+          {
+            id: `sl-${Date.now().toString(36)}`,
+            imageUrl,
+            caption,
+            alt,
+            updatedAt: now,
+          },
+        ];
+      } else {
+        nextSlides = galleryDraft.map((s) =>
+          s.id === galleryEditorTargetId
+            ? { ...s, imageUrl, caption, alt, updatedAt: now }
+            : s
+        );
+      }
+
+      setGallerySaving(true);
+      setGalleryModalError(null);
+      try {
+        await onSaveGallerySlides(nextSlides);
+        setGalleryDraft(nextSlides);
+        setGalleryDirty(false);
+        closeGallerySlideModal();
+      } catch (err) {
+        setGalleryModalError(
+          err instanceof Error ? err.message : 'Gagal menyimpan foto galeri.'
+        );
+      } finally {
+        setGallerySaving(false);
+      }
+    }
+
+    async function handleSaveGalleryOrderOrCaptions() {
+      if (galleryDraft.length === 0) return;
+      setGallerySaving(true);
+      try {
+        await onSaveGallerySlides(galleryDraft);
+        setGalleryDirty(false);
+      } finally {
+        setGallerySaving(false);
+      }
+    }
+
+    function moveGallerySlide(index: number, direction: -1 | 1) {
+      const targetIndex = index + direction;
+      if (targetIndex < 0 || targetIndex >= galleryDraft.length) return;
+      const copy = [...galleryDraft];
+      const [item] = copy.splice(index, 1);
+      copy.splice(targetIndex, 0, item);
+      setGalleryDraft(copy);
+      setGalleryDirty(true);
+    }
+
+    function removeGallerySlide(slideId: string) {
+      if (galleryDraft.length <= 1) return;
+      setGalleryDraft((prev) => prev.filter((s) => s.id !== slideId));
+      setGalleryDirty(true);
+    }
+
+    return (
+      <div className="space-y-6">
+        <div className="flex flex-wrap items-center justify-between gap-4 pb-5 border-b border-slate-200/90 dark:border-slate-800">
+          <div>
+            <h1 className="text-2xl font-bold tracking-[-0.02em] text-slate-950 dark:text-slate-50">
+              Galeri Foto Beranda (Slide 5 Detik)
+            </h1>
+            <p className="text-sm text-slate-500 dark:text-slate-400 mt-1">
+              Ubah, unggah, atur urutan, atau tambahkan foto spanduk beranda yang berganti otomatis setiap 5 detik.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+            <button
+              type="button"
+              disabled={gallerySaving}
+              onClick={async () => {
+                setGallerySaving(true);
+                try {
+                  await onResetGallerySlides();
+                  setGalleryDirty(false);
+                } finally {
+                  setGallerySaving(false);
+                }
+              }}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-700 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              <span>Pulihkan Foto Bawaan</span>
+            </button>
+            <button
+              type="button"
+              disabled={galleryDraft.length >= 10 || gallerySaving}
+              onClick={openAddGallerySlide}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-[#1A2B5E] dark:text-indigo-200 bg-indigo-50 dark:bg-indigo-950/60 border border-indigo-200 dark:border-indigo-800 hover:bg-indigo-100 dark:hover:bg-indigo-900/60 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>Tambah Slide ({galleryDraft.length}/10)</span>
+            </button>
+            <button
+              type="button"
+              disabled={!galleryDirty || gallerySaving}
+              onClick={handleSaveGalleryOrderOrCaptions}
+              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#1A2B5E] hover:bg-[#132047] dark:bg-indigo-600 dark:hover:bg-indigo-500 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-40"
+            >
+              <Save className="w-3.5 h-3.5" />
+              <span>{gallerySaving ? 'Menyimpan...' : 'Simpan Perubahan'}</span>
+            </button>
+          </div>
+        </div>
+
+        {galleryDirty && (
+          <div className="bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+            <span className="text-xs font-medium text-amber-900 dark:text-amber-200">
+              Ada perubahan urutan, keterangan, atau penghapusan slide yang belum disimpan ke Beranda.
+            </span>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  setGalleryDraft(heroSlides);
+                  setGalleryDirty(false);
+                }}
+                className="px-3 py-1.5 text-xs font-medium text-amber-900 dark:text-amber-200 hover:underline cursor-pointer"
+              >
+                Batalkan
+              </button>
+              <button
+                type="button"
+                disabled={gallerySaving}
+                onClick={handleSaveGalleryOrderOrCaptions}
+                className="px-3.5 py-1.5 text-xs font-semibold text-white bg-[#1A2B5E] hover:bg-[#132047] dark:bg-indigo-600 rounded-lg cursor-pointer"
+              >
+                Simpan ke Beranda Sekarang
+              </button>
+            </div>
+          </div>
+        )}
+
+        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-5">
+          {galleryDraft.map((slide, index) => (
+            <div
+              key={slide.id}
+              className="bg-white dark:bg-[#111723] border border-slate-200/90 dark:border-slate-800 rounded-xl overflow-hidden flex flex-col justify-between"
+            >
+              <div>
+                <div className="relative aspect-video bg-slate-900 overflow-hidden border-b border-slate-200/80 dark:border-slate-800">
+                  <img
+                    src={slide.imageUrl}
+                    alt={slide.alt}
+                    referrerPolicy="no-referrer"
+                    className="w-full h-full object-cover"
+                  />
+                  <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/75 via-black/30 to-transparent px-3.5 py-2.5 flex items-center justify-between gap-2 text-white">
+                    <span className="text-xs font-mono tabular-nums font-semibold">
+                      Slide {String(index + 1).padStart(2, '0')}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => openEditGallerySlide(slide)}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-semibold bg-white/95 text-slate-900 hover:bg-white rounded-md shadow-xs cursor-pointer whitespace-nowrap"
+                    >
+                      <ImagePlus className="w-3.5 h-3.5" />
+                      <span>Ganti Foto</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div className="p-4 space-y-3">
+                  <div>
+                    <label className="block text-[11px] font-medium text-slate-500 dark:text-slate-400 mb-1">
+                      Judul / Keterangan Slide
+                    </label>
+                    <input
+                      type="text"
+                      value={slide.caption}
+                      maxLength={100}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setGalleryDraft((prev) =>
+                          prev.map((s) =>
+                            s.id === slide.id ? { ...s, caption: val } : s
+                          )
+                        );
+                        setGalleryDirty(true);
+                      }}
+                      className="w-full px-3 py-1.5 text-sm bg-[#F6F7FA] dark:bg-[#0B0F17] border border-slate-200 dark:border-slate-800 rounded-lg text-slate-900 dark:text-slate-100 focus:outline-none focus:border-[#1A2B5E] dark:focus:border-indigo-500"
+                    />
+                  </div>
+                  <div className="text-[11px] font-mono text-slate-400 dark:text-slate-500 truncate">
+                    {slide.imageUrl}
+                  </div>
+                </div>
+              </div>
+
+              <div className="px-4 py-3 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between gap-2 bg-slate-50/70 dark:bg-[#0B0F17]/60">
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={index === 0}
+                    onClick={() => moveGallerySlide(index, -1)}
+                    aria-label={`Geser slide ${index + 1} ke kiri`}
+                    title="Geser maju"
+                    className="p-1.5 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 disabled:opacity-35 cursor-pointer"
+                  >
+                    <ArrowUp className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    disabled={index === galleryDraft.length - 1}
+                    onClick={() => moveGallerySlide(index, 1)}
+                    aria-label={`Geser slide ${index + 1} ke kanan`}
+                    title="Geser mundur"
+                    className="p-1.5 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 disabled:opacity-35 cursor-pointer"
+                  >
+                    <ArrowDown className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => openEditGallerySlide(slide)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-[#1A2B5E] dark:text-indigo-300 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-700 rounded-md cursor-pointer whitespace-nowrap"
+                  >
+                    <Pencil className="w-3 h-3" />
+                    <span>Sunting</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={galleryDraft.length <= 1}
+                    onClick={() => removeGallerySlide(slide.id)}
+                    title={
+                      galleryDraft.length <= 1
+                        ? 'Minimal harus ada 1 slide pada galeri beranda'
+                        : 'Hapus slide ini'
+                    }
+                    className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-red-600 dark:text-red-400 bg-red-50/80 dark:bg-red-950/40 border border-red-200/80 dark:border-red-900/70 hover:bg-red-100 rounded-md disabled:opacity-35 cursor-pointer whitespace-nowrap"
+                  >
+                    <Trash2 className="w-3 h-3" />
+                    <span>Hapus</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          ))}
+        </div>
+
+        {/* Modal Edit / Upload / Add Gallery Slide Photo */}
+        {(galleryIsAddingNew || galleryEditorTargetId) && (
+          <div
+            className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/55 dark:bg-black/75 backdrop-blur-xs p-4"
+            onClick={closeGallerySlideModal}
+          >
+            <div
+              className="bg-white dark:bg-[#111723] border border-slate-200/90 dark:border-slate-800 rounded-2xl w-full max-w-xl shadow-xl overflow-hidden max-h-[90vh] flex flex-col"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-center justify-between px-6 py-4 border-b border-slate-200 dark:border-slate-800">
+                <h2 className="text-lg font-bold text-slate-900 dark:text-slate-100">
+                  {galleryIsAddingNew ? 'Tambah Foto Slide Beranda' : 'Ubah Foto Slide Beranda'}
+                </h2>
+                <button
+                  type="button"
+                  onClick={closeGallerySlideModal}
+                  aria-label="Tutup dialog foto galeri"
+                  className="p-1.5 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              <form onSubmit={handleApplyAndSaveSlide} className="p-6 space-y-4 overflow-y-auto">
+                <div className="relative aspect-video rounded-xl overflow-hidden border border-slate-200 dark:border-slate-800 bg-slate-900">
+                  {gallerySlideForm.imageUrl ? (
+                    <img
+                      src={gallerySlideForm.imageUrl}
+                      alt={gallerySlideForm.alt || 'Pratinjau foto slide'}
+                      referrerPolicy="no-referrer"
+                      className="w-full h-full object-cover"
+                    />
+                  ) : (
+                    <div className="w-full h-full flex items-center justify-center text-xs text-slate-400">
+                      Belum ada foto dipilih
+                    </div>
+                  )}
+                  {galleryUploadBusy && (
+                    <div className="absolute inset-0 bg-black/60 flex items-center justify-center text-xs font-medium text-white">
+                      Mengunggah foto ke server...
+                    </div>
+                  )}
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                    Unggah Foto dari Perangkat (JPG, PNG, WEBP — Maks. 8 MB)
+                  </label>
+                  <label className="flex items-center justify-center gap-2 px-4 py-3 border border-dashed border-slate-300 dark:border-slate-700 rounded-xl bg-[#F6F7FA] dark:bg-[#0B0F17] hover:border-[#1A2B5E] dark:hover:border-indigo-500 cursor-pointer transition-colors text-xs font-medium text-slate-700 dark:text-slate-200">
+                    <Upload className="w-4 h-4 text-[#1A2B5E] dark:text-indigo-400" />
+                    <span>
+                      {galleryUploadBusy ? 'Mengunggah...' : 'Pilih File Foto dari Komputer'}
+                    </span>
+                    <input
+                      type="file"
+                      accept="image/png,image/jpeg,image/webp"
+                      disabled={galleryUploadBusy}
+                      onChange={(e) => {
+                        const file = e.target.files?.[0];
+                        if (file) void handleGalleryFilePicked(file);
+                        e.target.value = '';
+                      }}
+                      className="hidden"
+                    />
+                  </label>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                    Atau Pilih Foto Preset Kazyfi Library
+                  </label>
+                  <div className="grid grid-cols-5 gap-2">
+                    {GALLERY_PRESETS.map((preset) => {
+                      const selected = gallerySlideForm.imageUrl === preset.url;
+                      return (
+                        <button
+                          key={preset.url}
+                          type="button"
+                          onClick={() =>
+                            setGallerySlideForm((prev) => ({
+                              ...prev,
+                              imageUrl: preset.url,
+                            }))
+                          }
+                          title={preset.label}
+                          className={`relative aspect-video rounded-lg overflow-hidden border-2 transition-all cursor-pointer ${
+                            selected
+                              ? 'border-[#1A2B5E] dark:border-indigo-400 ring-2 ring-[#1A2B5E]/25'
+                              : 'border-slate-200 dark:border-slate-700 opacity-80 hover:opacity-100'
+                          }`}
+                        >
+                          <img
+                            src={preset.url}
+                            alt={preset.label}
+                            referrerPolicy="no-referrer"
+                            className="w-full h-full object-cover"
+                          />
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Atau Masukkan URL Foto (https://)
+                  </label>
+                  <input
+                    type="text"
+                    value={gallerySlideForm.imageUrl}
+                    onChange={(e) =>
+                      setGallerySlideForm((prev) => ({
+                        ...prev,
+                        imageUrl: e.target.value,
+                      }))
+                    }
+                    placeholder="https://... atau /api/gallery-images/..."
+                    className="w-full px-3 py-2 text-xs font-mono bg-white dark:bg-[#0B0F17] border border-slate-200 dark:border-slate-800 rounded-lg text-slate-900 dark:text-slate-100 focus:outline-none focus:border-[#1A2B5E] dark:focus:border-indigo-500"
+                  />
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                      Judul / Keterangan Slide
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      maxLength={100}
+                      value={gallerySlideForm.caption}
+                      onChange={(e) =>
+                        setGallerySlideForm((prev) => ({
+                          ...prev,
+                          caption: e.target.value,
+                        }))
+                      }
+                      placeholder="Contoh: Atrium Utama Kazyfi Library"
+                      className="w-full px-3 py-2 text-sm bg-white dark:bg-[#0B0F17] border border-slate-200 dark:border-slate-800 rounded-lg text-slate-900 dark:text-slate-100 focus:outline-none focus:border-[#1A2B5E] dark:focus:border-indigo-500"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                      Deskripsi Alt Aksesibilitas
+                    </label>
+                    <input
+                      type="text"
+                      maxLength={180}
+                      value={gallerySlideForm.alt}
+                      onChange={(e) =>
+                        setGallerySlideForm((prev) => ({
+                          ...prev,
+                          alt: e.target.value,
+                        }))
+                      }
+                      placeholder="Deskripsi singkat foto"
+                      className="w-full px-3 py-2 text-sm bg-white dark:bg-[#0B0F17] border border-slate-200 dark:border-slate-800 rounded-lg text-slate-900 dark:text-slate-100 focus:outline-none focus:border-[#1A2B5E] dark:focus:border-indigo-500"
+                    />
+                  </div>
+                </div>
+
+                {galleryModalError && (
+                  <p className="text-xs text-red-600 dark:text-red-400">
+                    {galleryModalError}
+                  </p>
+                )}
+
+                <div className="flex items-center justify-end gap-3 pt-3 border-t border-slate-100 dark:border-slate-800">
+                  <button
+                    type="button"
+                    onClick={closeGallerySlideModal}
+                    className="px-4 py-2 text-sm font-medium text-slate-600 dark:text-slate-400 cursor-pointer"
+                  >
+                    Batal
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={gallerySaving || galleryUploadBusy}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-semibold text-white bg-[#1A2B5E] hover:bg-[#132047] dark:bg-indigo-600 dark:hover:bg-indigo-500 rounded-lg disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                  >
+                    <CheckCircle2 className="w-4 h-4" />
+                    <span>
+                      {gallerySaving ? 'Menyimpan...' : 'Simpan & Terapkan ke Beranda'}
+                    </span>
+                  </button>
+                </div>
+              </form>
+            </div>
+          </div>
+        )}
+      </div>
+    );
   }
 
   // =========================================================================

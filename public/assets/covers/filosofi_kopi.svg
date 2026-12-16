@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 480" width="360" height="480">
+  <rect width="360" height="480" fill="#231712"/>
+  <rect x="24" y="24" width="312" height="432" fill="none" stroke="#D4A373" stroke-width="1.2" opacity="0.6"/>
+  <circle cx="180" cy="188" r="78" fill="#3B241A" stroke="#D4A373" stroke-width="2"/>
+  <circle cx="180" cy="188" r="56" fill="#5C3A28"/>
+  <circle cx="180" cy="188" r="46" fill="#2E1B12"/>
+  <path d="M162 178 C170 162 192 164 198 184 C202 198 188 214 172 208 C162 204 158 190 162 178 Z" fill="#D4A373" opacity="0.85"/>
+  <path d="M168 176 C176 184 184 192 190 202" stroke="#2E1B12" stroke-width="2.5" stroke-linecap="round"/>
+  <text x="180" y="314" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="25" font-weight="700" letter-spacing="4" fill="#FAF0E6">FILOSOFI KOPI</text>
+  <line x1="115" y1="336" x2="245" y2="336" stroke="#D4A373" stroke-width="1.2" opacity="0.7"/>
+  <text x="180" y="366" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="14" font-weight="600" letter-spacing="4" fill="#E6CCB2">DEE LESTARI</text>
+  <text x="180" y="424" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="10" letter-spacing="2" fill="#B08968">BENTANG PUSTAKA</text>
+</svg>
