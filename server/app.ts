@@ -1793,12 +1793,110 @@ export function createApiApp(options?: { enableBackgroundScheduler?: boolean }) 
     }
   }
 
+  function mergeById<T extends { id: string }>(preferred: T[], existing: T[]): T[] {
+    const seen = new Set(preferred.map((item) => item.id));
+    return [...preferred, ...existing.filter((item) => !seen.has(item.id))];
+  }
+
+  async function syncBundledAssetsToStorage(
+    bundle: NonNullable<ReturnType<StorageBackend['getBundledSnapshot']>>,
+    bundledBooks: Book[]
+  ): Promise<void> {
+    if (!storage.isPersistent) return;
+    for (const fileName of bundle.coverFiles) {
+      const asset = storage.getBundledCoverImage(fileName);
+      if (asset) {
+        await storage.saveCoverImage(fileName, asset.buffer, asset.mime);
+      }
+    }
+    for (const fileName of bundle.galleryFiles) {
+      const asset = storage.getBundledGalleryImage(fileName);
+      if (asset) {
+        await storage.saveGalleryImage(fileName, asset.buffer, asset.mime);
+      }
+    }
+    const bundledPdfSet = new Set(bundle.pdfFiles);
+    for (const fileName of bundle.pdfFiles) {
+      const bookId = fileName.replace(/\.pdf$/i, '');
+      const buf = storage.getBundledPdf(bookId);
+      if (buf) {
+        await storage.savePdf(bookId, buf);
+      }
+    }
+    for (const book of bundledBooks) {
+      if (!book.hasPdf && !bundledPdfSet.has(`${book.id}.pdf`)) {
+        await storage.deletePdf(book.id);
+      }
+    }
+  }
+
   async function ensureInitialized(): Promise<void> {
     if (initialized) return;
     if (!initPromise) {
       initPromise = (async () => {
         try {
           const loaded = await storage.loadDbState();
+          const bundle = storage.getBundledSnapshot();
+
+          if (bundle && bundle.state && typeof bundle.state === 'object') {
+            const storedFp = await storage.getBundledFingerprintMarker();
+            const rawBundle = bundle.state as Partial<DatabaseState>;
+
+            if (!loaded.state || typeof loaded.state !== 'object') {
+              const normalizedBundle = await normalizeLoadedState(rawBundle, {
+                syncLocalPdfFs: false,
+              });
+              await syncBundledAssetsToStorage(bundle, normalizedBundle.books);
+              if (!rawBundle.seededIndonesianNovelsV1 || !rawBundle.seededBookPdfsV1) {
+                await seedFlagshipPdfsInStorage(normalizedBundle);
+              }
+              reconcileLoansAndBooks(normalizedBundle, { syncLocalPdfFs: false });
+              db = normalizedBundle;
+              currentSyncVersion = Math.max(1, bundle.version, loaded.version);
+              await storage.saveDbState(db, currentSyncVersion);
+              await storage.setBundledFingerprintMarker(bundle.fingerprint);
+              return;
+            }
+
+            if (storedFp !== bundle.fingerprint) {
+              const liveState = await normalizeLoadedState(loaded.state as Partial<DatabaseState>, {
+                syncLocalPdfFs: false,
+              });
+              const bundleState = await normalizeLoadedState(rawBundle, {
+                syncLocalPdfFs: false,
+              });
+              await syncBundledAssetsToStorage(bundle, bundleState.books);
+
+              const merged: DatabaseState = {
+                ...liveState,
+                ...bundleState,
+                books: bundleState.books,
+                heroSlides: bundleState.heroSlides ?? liveState.heroSlides,
+                members: mergeById(bundleState.members, liveState.members),
+                loans: mergeById(bundleState.loans, liveState.loans),
+                reservations: mergeById(bundleState.reservations, liveState.reservations),
+                reviews: mergeById(bundleState.reviews, liveState.reviews),
+                reports: mergeById(bundleState.reports, liveState.reports),
+                activities: mergeById(bundleState.activities, liveState.activities).slice(0, 60),
+                reportSchedule: bundleState.reportSchedule ?? liveState.reportSchedule,
+                adminCredential: liveState.adminCredential ?? bundleState.adminCredential ?? null,
+                memberCredentials: {
+                  ...(bundleState.memberCredentials ?? {}),
+                  ...(liveState.memberCredentials ?? {}),
+                },
+              };
+              if (!rawBundle.seededIndonesianNovelsV1 || !rawBundle.seededBookPdfsV1) {
+                await seedFlagshipPdfsInStorage(merged);
+              }
+              reconcileLoansAndBooks(merged, { syncLocalPdfFs: false });
+              db = merged;
+              currentSyncVersion = Math.max(loaded.version, bundle.version) + 1;
+              await storage.saveDbState(db, currentSyncVersion);
+              await storage.setBundledFingerprintMarker(bundle.fingerprint);
+              return;
+            }
+          }
+
           if (loaded.state && typeof loaded.state === 'object') {
             const rawParsed = loaded.state as Partial<DatabaseState>;
             db = await normalizeLoadedState(rawParsed, {

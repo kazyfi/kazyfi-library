@@ -1564,10 +1564,10 @@ export function AdminDashboard({
                 Penyimpanan Cloud Vercel Belum Terhubung (Mode Sementara /tmp)
               </div>
               <p className="leading-relaxed text-amber-800 dark:text-amber-300/90">
-                Perubahan cover buku dan file PDF saat ini hanya tersimpan di kontainer Vercel yang aktif dan dapat terhapus saat server restart. Hubungkan{' '}
+                Perubahan yang di-push lewat GitHub otomatis terbaca di Vercel, tetapi edit yang dilakukan langsung di domain Vercel saat ini hanya tersimpan sementara di kontainer aktif. Hubungkan{' '}
                 <span className="font-mono font-semibold">Vercel Blob</span> (<span className="font-mono">BLOB_READ_WRITE_TOKEN</span>) atau{' '}
                 <span className="font-mono font-semibold">Upstash Redis / Vercel KV</span> (<span className="font-mono">KV_REST_API_URL</span> &amp;{' '}
-                <span className="font-mono">KV_REST_API_TOKEN</span>) di dashboard Storage Vercel agar cover &amp; PDF tersinkron permanen secara real-time di seluruh domain.
+                <span className="font-mono">KV_REST_API_TOKEN</span>) di dashboard Storage Vercel agar edit langsung dari domain Vercel tersimpan permanen dan real-time.
               </p>
             </div>
           </div>

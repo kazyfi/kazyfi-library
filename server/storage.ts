@@ -1,10 +1,20 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { del, get as blobGet, list as blobList, put as blobPut, type BlobAccessType } from '@vercel/blob';
 import type { StorageMode } from '../src/types/library.ts';
 
 const REDIS_CHUNK_BASE64_LEN = 480_000; // ~360KB binary per Redis key, safely below 1MB REST limit
+
+export interface BundledSnapshot {
+  fingerprint: string;
+  state: unknown | null;
+  version: number;
+  coverFiles: string[];
+  pdfFiles: string[];
+  galleryFiles: string[];
+}
 
 export interface StorageBackend {
   mode: StorageMode;
@@ -12,6 +22,12 @@ export interface StorageBackend {
   getSyncVersion(): Promise<number>;
   loadDbState(): Promise<{ state: unknown | null; version: number }>;
   saveDbState(state: unknown, nextVersion: number): Promise<void>;
+  getBundledSnapshot(): BundledSnapshot | null;
+  getBundledPdf(bookId: string): Buffer | null;
+  getBundledCoverImage(fileName: string): { buffer: Buffer; mime: string } | null;
+  getBundledGalleryImage(fileName: string): { buffer: Buffer; mime: string } | null;
+  getBundledFingerprintMarker(): Promise<string | null>;
+  setBundledFingerprintMarker(fingerprint: string): Promise<void>;
   savePdf(bookId: string, buffer: Buffer): Promise<void>;
   getPdf(bookId: string): Promise<Buffer | null>;
   deletePdf(bookId: string): Promise<void>;
@@ -154,6 +170,24 @@ export function createStorageBackend(options: {
   const chunksDir = path.resolve(dataDir, 'chunks');
   const dbFile = path.resolve(dataDir, 'library-db.json');
   const versionFile = path.resolve(dataDir, 'library-version.txt');
+  const bundleFpFile = path.resolve(dataDir, 'bundle-fp.txt');
+
+  // Resolve repo-committed data/ directory bundled into serverless deployments
+  const moduleDir = path.dirname(fileURLToPath(import.meta.url));
+  const candidateBundleDirs = [
+    path.resolve(process.cwd(), 'data'),
+    path.resolve(moduleDir, '..', 'data'),
+  ];
+  const bundledDataDir =
+    candidateBundleDirs.find(
+      (dir) =>
+        path.resolve(dir) !== path.resolve(dataDir) &&
+        fs.existsSync(path.resolve(dir, 'library-db.json'))
+    ) ?? null;
+
+  const deletedBundledPdfs = new Set<string>();
+  const deletedBundledCovers = new Set<string>();
+  const deletedBundledGalleries = new Set<string>();
 
   const redisUrl = (process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL || '').trim();
   const redisToken = (process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN || '').trim();
@@ -195,6 +229,18 @@ export function createStorageBackend(options: {
     return resolved;
   }
 
+  function listDirClean(dir: string): string[] {
+    try {
+      if (!fs.existsSync(dir)) return [];
+      return fs
+        .readdirSync(dir)
+        .filter((name) => !name.startsWith('.') && !name.endsWith('.tmp'))
+        .sort();
+    } catch {
+      return [];
+    }
+  }
+
   // Local FS helpers
   function readLocalVersion(): number {
     try {
@@ -220,14 +266,147 @@ export function createStorageBackend(options: {
   // Redis keys
   const REDIS_DB_KEY = 'kazyfi:db:v1';
   const REDIS_VERSION_KEY = 'kazyfi:db:version';
+  const REDIS_BUNDLE_FP_KEY = 'kazyfi:bundle:fp';
 
   // Blob paths
   const BLOB_DB_PATH = 'kazyfi-state/library-db.json';
   const BLOB_VERSION_PATH = 'kazyfi-state/version.txt';
+  const BLOB_BUNDLE_FP_PATH = 'kazyfi-state/bundle-fp.txt';
 
   return {
     mode,
     isPersistent,
+
+    getBundledSnapshot() {
+      if (!bundledDataDir) return null;
+      try {
+        const bundledDbPath = path.resolve(bundledDataDir, 'library-db.json');
+        if (!fs.existsSync(bundledDbPath)) return null;
+        const dbRaw = fs.readFileSync(bundledDbPath, 'utf-8');
+        const state = JSON.parse(dbRaw) as unknown;
+        const bundledVerPath = path.resolve(bundledDataDir, 'library-version.txt');
+        let version = 1;
+        if (fs.existsSync(bundledVerPath)) {
+          const parsedVer = Number(fs.readFileSync(bundledVerPath, 'utf-8').trim());
+          if (Number.isFinite(parsedVer) && parsedVer > 0) version = parsedVer;
+        }
+        const coversDir = path.resolve(bundledDataDir, 'covers');
+        const pdfsDir = path.resolve(bundledDataDir, 'pdfs');
+        const galleriesDir = path.resolve(bundledDataDir, 'gallery');
+        const coverFiles = listDirClean(coversDir);
+        const pdfFiles = listDirClean(pdfsDir);
+        const galleryFiles = listDirClean(galleriesDir);
+
+        const hash = crypto.createHash('sha256');
+        hash.update(dbRaw);
+        for (const [subDir, files] of [
+          [coversDir, coverFiles],
+          [pdfsDir, pdfFiles],
+          [galleriesDir, galleryFiles],
+        ] as const) {
+          for (const f of files) {
+            const full = path.resolve(subDir, f);
+            try {
+              const st = fs.statSync(full);
+              hash.update(`|${f}:${st.size}`);
+            } catch {
+              hash.update(`|${f}:0`);
+            }
+          }
+        }
+        return {
+          fingerprint: hash.digest('hex').slice(0, 24),
+          state,
+          version,
+          coverFiles,
+          pdfFiles,
+          galleryFiles,
+        };
+      } catch {
+        return null;
+      }
+    },
+
+    getBundledPdf(bookId) {
+      if (!bundledDataDir) return null;
+      const target = safeLocalPath(path.resolve(bundledDataDir, 'pdfs'), `${bookId}.pdf`);
+      if (!target || !fs.existsSync(target)) return null;
+      try {
+        return fs.readFileSync(target);
+      } catch {
+        return null;
+      }
+    },
+
+    getBundledCoverImage(fileName) {
+      if (!bundledDataDir) return null;
+      const target = safeLocalPath(path.resolve(bundledDataDir, 'covers'), fileName);
+      if (!target || !fs.existsSync(target)) return null;
+      try {
+        return { buffer: fs.readFileSync(target), mime: guessImageMimeFromName(fileName) };
+      } catch {
+        return null;
+      }
+    },
+
+    getBundledGalleryImage(fileName) {
+      if (!bundledDataDir) return null;
+      const target = safeLocalPath(path.resolve(bundledDataDir, 'gallery'), fileName);
+      if (!target || !fs.existsSync(target)) return null;
+      try {
+        return { buffer: fs.readFileSync(target), mime: guessImageMimeFromName(fileName) };
+      } catch {
+        return null;
+      }
+    },
+
+    async getBundledFingerprintMarker() {
+      if (redis) {
+        try {
+          const val = await redis.cmd<string | null>(['GET', REDIS_BUNDLE_FP_KEY]);
+          return typeof val === 'string' && val.trim() ? val.trim() : null;
+        } catch {
+          return null;
+        }
+      }
+      if (blob) {
+        try {
+          const res = await blob.getBuffer(BLOB_BUNDLE_FP_PATH, false);
+          if (res) {
+            const text = res.buffer.toString('utf-8').trim();
+            return text || null;
+          }
+        } catch {
+          return null;
+        }
+      }
+      try {
+        if (fs.existsSync(bundleFpFile)) {
+          const text = fs.readFileSync(bundleFpFile, 'utf-8').trim();
+          return text || null;
+        }
+      } catch {
+        // ignore
+      }
+      return null;
+    },
+
+    async setBundledFingerprintMarker(fingerprint) {
+      if (redis) {
+        await redis.cmd(['SET', REDIS_BUNDLE_FP_KEY, fingerprint]);
+        return;
+      }
+      if (blob) {
+        await blob.putBuffer(BLOB_BUNDLE_FP_PATH, fingerprint, 'text/plain', 0);
+        return;
+      }
+      try {
+        ensureLocalDirs();
+        fs.writeFileSync(bundleFpFile, fingerprint, 'utf-8');
+      } catch {
+        // ignore
+      }
+    },
 
     async getSyncVersion() {
       if (redis) {
@@ -326,6 +505,7 @@ export function createStorageBackend(options: {
     },
 
     async savePdf(bookId, buffer) {
+      deletedBundledPdfs.delete(bookId);
       if (blob) {
         await blob.putBuffer(`kazyfi-pdfs/${bookId}.pdf`, buffer, 'application/pdf', 60);
         return;
@@ -372,24 +552,44 @@ export function createStorageBackend(options: {
     async getPdf(bookId) {
       if (blob) {
         const res = await blob.getBuffer(`kazyfi-pdfs/${bookId}.pdf`, false);
-        return res ? res.buffer : null;
+        if (res) return res.buffer;
+        if (!deletedBundledPdfs.has(bookId) && bundledDataDir) {
+          const bundled = safeLocalPath(path.resolve(bundledDataDir, 'pdfs'), `${bookId}.pdf`);
+          if (bundled && fs.existsSync(bundled)) return fs.readFileSync(bundled);
+        }
+        return null;
       }
       if (redis) {
         const metaRaw = await redis.cmd<string | null>(['GET', `kazyfi:pdf:${bookId}:meta`]);
-        if (!metaRaw) return null;
-        const meta = JSON.parse(metaRaw) as { chunks: number };
-        if (!meta.chunks || meta.chunks <= 0) return null;
-        const keys = Array.from({ length: meta.chunks }, (_, idx) => `kazyfi:pdf:${bookId}:c:${idx}`);
-        const parts = await redis.cmd<Array<string | null>>(['MGET', ...keys]);
-        if (parts.some((p) => typeof p !== 'string')) return null;
-        return Buffer.from(parts.join(''), 'base64');
+        if (metaRaw) {
+          const meta = JSON.parse(metaRaw) as { chunks: number };
+          if (meta.chunks && meta.chunks > 0) {
+            const keys = Array.from({ length: meta.chunks }, (_, idx) => `kazyfi:pdf:${bookId}:c:${idx}`);
+            const parts = await redis.cmd<Array<string | null>>(['MGET', ...keys]);
+            if (!parts.some((p) => typeof p !== 'string')) {
+              return Buffer.from(parts.join(''), 'base64');
+            }
+          }
+        }
+        if (!deletedBundledPdfs.has(bookId) && bundledDataDir) {
+          const bundled = safeLocalPath(path.resolve(bundledDataDir, 'pdfs'), `${bookId}.pdf`);
+          if (bundled && fs.existsSync(bundled)) return fs.readFileSync(bundled);
+        }
+        return null;
       }
       const target = safeLocalPath(pdfDir, `${bookId}.pdf`);
-      if (!target || !fs.existsSync(target)) return null;
-      return fs.readFileSync(target);
+      if (target && fs.existsSync(target)) {
+        return fs.readFileSync(target);
+      }
+      if (!deletedBundledPdfs.has(bookId) && bundledDataDir) {
+        const bundled = safeLocalPath(path.resolve(bundledDataDir, 'pdfs'), `${bookId}.pdf`);
+        if (bundled && fs.existsSync(bundled)) return fs.readFileSync(bundled);
+      }
+      return null;
     },
 
     async deletePdf(bookId) {
+      deletedBundledPdfs.add(bookId);
       if (blob) {
         await blob.remove(`kazyfi-pdfs/${bookId}.pdf`);
         return;
@@ -422,14 +622,29 @@ export function createStorageBackend(options: {
 
     async hasPdf(bookId) {
       if (blob) {
-        return blob.exists(`kazyfi-pdfs/${bookId}.pdf`);
+        if (await blob.exists(`kazyfi-pdfs/${bookId}.pdf`)) return true;
+        if (!deletedBundledPdfs.has(bookId) && bundledDataDir) {
+          const bundled = safeLocalPath(path.resolve(bundledDataDir, 'pdfs'), `${bookId}.pdf`);
+          return Boolean(bundled && fs.existsSync(bundled));
+        }
+        return false;
       }
       if (redis) {
         const exists = await redis.cmd<number>(['EXISTS', `kazyfi:pdf:${bookId}:meta`]);
-        return exists === 1;
+        if (exists === 1) return true;
+        if (!deletedBundledPdfs.has(bookId) && bundledDataDir) {
+          const bundled = safeLocalPath(path.resolve(bundledDataDir, 'pdfs'), `${bookId}.pdf`);
+          return Boolean(bundled && fs.existsSync(bundled));
+        }
+        return false;
       }
       const target = safeLocalPath(pdfDir, `${bookId}.pdf`);
-      return Boolean(target && fs.existsSync(target));
+      if (target && fs.existsSync(target)) return true;
+      if (!deletedBundledPdfs.has(bookId) && bundledDataDir) {
+        const bundled = safeLocalPath(path.resolve(bundledDataDir, 'pdfs'), `${bookId}.pdf`);
+        return Boolean(bundled && fs.existsSync(bundled));
+      }
+      return false;
     },
 
     async savePdfChunk(uploadId, chunkIndex, buffer) {
@@ -527,6 +742,7 @@ export function createStorageBackend(options: {
     },
 
     async saveCoverImage(fileName, buffer, mime) {
+      deletedBundledCovers.delete(fileName);
       if (blob) {
         await blob.putBuffer(`kazyfi-covers/${fileName}`, buffer, mime, 31536000);
         return `/api/cover-images/${fileName}`;
@@ -551,25 +767,49 @@ export function createStorageBackend(options: {
     async getCoverImage(fileName) {
       if (blob) {
         const res = await blob.getBuffer(`kazyfi-covers/${fileName}`, true);
-        if (!res) return null;
-        return { buffer: res.buffer, mime: guessImageMimeFromName(fileName) };
+        if (res) return { buffer: res.buffer, mime: guessImageMimeFromName(fileName) };
+        if (!deletedBundledCovers.has(fileName) && bundledDataDir) {
+          const bundled = safeLocalPath(path.resolve(bundledDataDir, 'covers'), fileName);
+          if (bundled && fs.existsSync(bundled)) {
+            return { buffer: fs.readFileSync(bundled), mime: guessImageMimeFromName(fileName) };
+          }
+        }
+        return null;
       }
       if (redis) {
         const raw = await redis.cmd<string | null>(['GET', `kazyfi:cover:${fileName}`]);
-        if (!raw) return null;
-        const parsed = JSON.parse(raw) as { mime?: string; b64?: string };
-        if (!parsed.b64) return null;
-        return {
-          buffer: Buffer.from(parsed.b64, 'base64'),
-          mime: parsed.mime || guessImageMimeFromName(fileName),
-        };
+        if (raw) {
+          const parsed = JSON.parse(raw) as { mime?: string; b64?: string };
+          if (parsed.b64) {
+            return {
+              buffer: Buffer.from(parsed.b64, 'base64'),
+              mime: parsed.mime || guessImageMimeFromName(fileName),
+            };
+          }
+        }
+        if (!deletedBundledCovers.has(fileName) && bundledDataDir) {
+          const bundled = safeLocalPath(path.resolve(bundledDataDir, 'covers'), fileName);
+          if (bundled && fs.existsSync(bundled)) {
+            return { buffer: fs.readFileSync(bundled), mime: guessImageMimeFromName(fileName) };
+          }
+        }
+        return null;
       }
       const target = safeLocalPath(coverDir, fileName);
-      if (!target || !fs.existsSync(target)) return null;
-      return { buffer: fs.readFileSync(target), mime: guessImageMimeFromName(fileName) };
+      if (target && fs.existsSync(target)) {
+        return { buffer: fs.readFileSync(target), mime: guessImageMimeFromName(fileName) };
+      }
+      if (!deletedBundledCovers.has(fileName) && bundledDataDir) {
+        const bundled = safeLocalPath(path.resolve(bundledDataDir, 'covers'), fileName);
+        if (bundled && fs.existsSync(bundled)) {
+          return { buffer: fs.readFileSync(bundled), mime: guessImageMimeFromName(fileName) };
+        }
+      }
+      return null;
     },
 
     async deleteCoverImage(fileName) {
+      deletedBundledCovers.add(fileName);
       if (blob) {
         await blob.remove(`kazyfi-covers/${fileName}`);
         return;
@@ -589,6 +829,7 @@ export function createStorageBackend(options: {
     },
 
     async saveGalleryImage(fileName, buffer, mime) {
+      deletedBundledGalleries.delete(fileName);
       if (blob) {
         await blob.putBuffer(`kazyfi-gallery/${fileName}`, buffer, mime, 31536000);
         return `/api/gallery-images/${fileName}`;
@@ -613,25 +854,49 @@ export function createStorageBackend(options: {
     async getGalleryImage(fileName) {
       if (blob) {
         const res = await blob.getBuffer(`kazyfi-gallery/${fileName}`, true);
-        if (!res) return null;
-        return { buffer: res.buffer, mime: guessImageMimeFromName(fileName) };
+        if (res) return { buffer: res.buffer, mime: guessImageMimeFromName(fileName) };
+        if (!deletedBundledGalleries.has(fileName) && bundledDataDir) {
+          const bundled = safeLocalPath(path.resolve(bundledDataDir, 'gallery'), fileName);
+          if (bundled && fs.existsSync(bundled)) {
+            return { buffer: fs.readFileSync(bundled), mime: guessImageMimeFromName(fileName) };
+          }
+        }
+        return null;
       }
       if (redis) {
         const raw = await redis.cmd<string | null>(['GET', `kazyfi:gallery:${fileName}`]);
-        if (!raw) return null;
-        const parsed = JSON.parse(raw) as { mime?: string; b64?: string };
-        if (!parsed.b64) return null;
-        return {
-          buffer: Buffer.from(parsed.b64, 'base64'),
-          mime: parsed.mime || guessImageMimeFromName(fileName),
-        };
+        if (raw) {
+          const parsed = JSON.parse(raw) as { mime?: string; b64?: string };
+          if (parsed.b64) {
+            return {
+              buffer: Buffer.from(parsed.b64, 'base64'),
+              mime: parsed.mime || guessImageMimeFromName(fileName),
+            };
+          }
+        }
+        if (!deletedBundledGalleries.has(fileName) && bundledDataDir) {
+          const bundled = safeLocalPath(path.resolve(bundledDataDir, 'gallery'), fileName);
+          if (bundled && fs.existsSync(bundled)) {
+            return { buffer: fs.readFileSync(bundled), mime: guessImageMimeFromName(fileName) };
+          }
+        }
+        return null;
       }
       const target = safeLocalPath(galleryDir, fileName);
-      if (!target || !fs.existsSync(target)) return null;
-      return { buffer: fs.readFileSync(target), mime: guessImageMimeFromName(fileName) };
+      if (target && fs.existsSync(target)) {
+        return { buffer: fs.readFileSync(target), mime: guessImageMimeFromName(fileName) };
+      }
+      if (!deletedBundledGalleries.has(fileName) && bundledDataDir) {
+        const bundled = safeLocalPath(path.resolve(bundledDataDir, 'gallery'), fileName);
+        if (bundled && fs.existsSync(bundled)) {
+          return { buffer: fs.readFileSync(bundled), mime: guessImageMimeFromName(fileName) };
+        }
+      }
+      return null;
     },
 
     async deleteGalleryImage(fileName) {
+      deletedBundledGalleries.add(fileName);
       if (blob) {
         await blob.remove(`kazyfi-gallery/${fileName}`);
         return;
@@ -651,17 +916,23 @@ export function createStorageBackend(options: {
     },
 
     async listGalleryImages() {
+      const bundledFiles = bundledDataDir
+        ? listDirClean(path.resolve(bundledDataDir, 'gallery')).filter(
+            (name) => !deletedBundledGalleries.has(name)
+          )
+        : [];
       if (blob) {
-        return blob.listNames('kazyfi-gallery/');
+        const names = await blob.listNames('kazyfi-gallery/');
+        return Array.from(new Set([...names, ...bundledFiles]));
       }
       if (redis) {
-        return [];
+        return bundledFiles;
       }
       try {
-        if (!fs.existsSync(galleryDir)) return [];
-        return fs.readdirSync(galleryDir);
+        const localFiles = listDirClean(galleryDir);
+        return Array.from(new Set([...localFiles, ...bundledFiles]));
       } catch {
-        return [];
+        return bundledFiles;
       }
     },
   };
